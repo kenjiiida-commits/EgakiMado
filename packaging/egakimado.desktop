@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=えがき窓
+Name[en]=EgakiMado
+GenericName=Image Generator
+Comment=stable-diffusion.cpp で画像を作る
+Comment[en]=Image generation GUI for stable-diffusion.cpp
+Exec=egakimado
+Icon=egakimado
+Terminal=false
+Categories=Graphics;
+Keywords=stable diffusion;AI;image;画像生成;
+StartupWMClass=egakimado
