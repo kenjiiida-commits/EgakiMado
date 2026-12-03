@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "えがき窓"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 HOME = os.path.expanduser("~")
 DEFAULT_SD_CLI = os.path.join(HOME, "stable-diffusion.cpp/build/bin/sd-cli")
 DEFAULT_MODELS_DIR = os.path.join(HOME, "sd-models")
@@ -84,6 +84,10 @@ def guess_model_defaults(path):
 
 
 STEP_RE = re.compile(r"(\d+)/(\d+)\s*-\s*([\d.]+)\s*(s/it|it/s)")
+RETRY_WAIT_SEC = 15          # 失敗したとき、やり直すまで待つ秒数
+MAX_CONSEC_FAIL = 3          # 何枚続けて失敗したら止めるか
+MIN_FREE_GB = 1.5            # 保存先の空きがこれより少なくなったら止める
+HANG_LIMIT_SEC = 20 * 60     # sd-cli が何も出力しないまま、この秒数たったら止まったとみなす
 SOUND_FILES = (
     "/usr/share/sounds/freedesktop/stereo/complete.oga",
     "/usr/share/sounds/freedesktop/stereo/bell.oga",
@@ -370,6 +374,7 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(self.build_main_tab())
         tabs.addTab(scroll, "生成")
         tabs.addTab(self.build_settings_tab(), "設定")
@@ -518,8 +523,28 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.seed_random)
 
         self.count = QSpinBox()
-        self.count.setRange(1, 20)
+        self.count.setRange(1, 999)
         self.count.setSuffix(" 枚")
+        self.endless = QCheckBox("止めるまで続ける")
+        self.endless.setToolTip("「■ 止める」を押すまで、シードを変えながら作り続けます")
+        self.endless.toggled.connect(lambda on: self.count.setEnabled(not on))
+        count_box = QWidget()
+        cbl = QHBoxLayout(count_box)
+        cbl.setContentsMargins(0, 0, 0, 0)
+        cbl.addWidget(self.count, 1)
+        cbl.addWidget(self.endless)
+        self.vary = QCheckBox("おまかせバリエーション")
+        self.vary.setToolTip("1枚ごとに、時間帯・天気・光・雰囲気・撮り方の言葉を\nランダムに2つ選んでプロンプトに足します")
+        self.vary_style = QCheckBox("画風もおまかせ")
+        self.vary_style.setToolTip("画風ボタンを選んでいないとき、1枚ごとに画風もランダムに選びます")
+        self.vary.toggled.connect(self.vary_style.setEnabled)
+        self.vary_style.setEnabled(False)
+        self.after_done = QComboBox()
+        self.after_done.addItem("終わったら：何もしない", "none")
+        self.after_done.addItem("終わったら：スリープ", "suspend")
+        self.after_done.addItem("終わったら：シャットダウン", "poweroff")
+        self.after_done.setToolTip("全部作り終わったら（失敗で止まったときも）、1分待ってから実行します。\n"
+                                   "「■ 止める」で自分で止めたときは実行しません")
 
         self.gen_btn = QPushButton("▶ 生成する")
         self.gen_btn.setMinimumHeight(44)
@@ -555,7 +580,8 @@ class MainWindow(QMainWindow):
         ml.addWidget(self.kind_combo)
         self.kind = "general"
         self._applying_model = False
-        self.quality_tags = QCheckBox("品質タグとおすすめネガティブを自動で付ける（アニメ・写真）")
+        self.quality_tags = QCheckBox("品質タグとおすすめネガティブを自動で付ける")
+        self.quality_tags.setToolTip("種類が「アニメ」「写真」のときに、きれいに描くための言葉を自動で足します")
 
         form.addRow("モデル", model_box)
         form.addRow("日本語で指示", self.ja)
@@ -625,7 +651,14 @@ class MainWindow(QMainWindow):
         form.addRow("ステップ数", self.steps)
         form.addRow("CFGスケール", self.cfg)
         form.addRow("シード", seed_box)
-        form.addRow("枚数", self.count)
+        form.addRow("枚数", count_box)
+        vary_box = QWidget()
+        vbl = QHBoxLayout(vary_box)
+        vbl.setContentsMargins(0, 0, 0, 0)
+        vbl.addWidget(self.vary)
+        vbl.addWidget(self.vary_style)
+        vbl.addStretch(1)
+        form.addRow("", vary_box)
         self.init_box = InitImageBox(self.on_init_changed)
         self.strength = QDoubleSpinBox()
         self.strength.setRange(0.05, 1.0)
@@ -634,7 +667,9 @@ class MainWindow(QMainWindow):
         self.strength.setToolTip("小さいほど元の画像に近く、大きいほどプロンプトに沿って大きく変わります")
         srow = QHBoxLayout()
         srow.addWidget(self.strength)
-        srow.addWidget(QLabel("0.3＝少し変える / 0.6＝ほどよく / 0.85＝大きく"))
+        hint = QLabel("0.3少し / 0.6ほどよく / 0.85大きく")
+        hint.setStyleSheet("color:#888;")
+        srow.addWidget(hint)
         form.addRow("元の画像", self.init_box)
         self.strength_row = self._wrap(srow)
         form.addRow("変化の強さ", self.strength_row)
@@ -642,6 +677,7 @@ class MainWindow(QMainWindow):
         btns = QHBoxLayout()
         btns.addWidget(self.gen_btn, 3)
         btns.addWidget(self.stop_btn, 1)
+        form.addRow("寝る前に", self.after_done)
         form.addRow(self._wrap(btns))
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -918,11 +954,16 @@ class MainWindow(QMainWindow):
         kd = KINDS[self.kind]
         return bool(kd["quality"] or kd["negative"]) and self.quality_tags.isChecked()
 
-    def full_prompt(self):
+    def full_prompt(self, extra_words=None, style_idx=None):
         p = self.prompt.toPlainText().strip()
-        i = self.current_style()
+        i = self.current_style() if style_idx is None else style_idx
         if i >= 0:
             p = f"{p}, {STYLES[i][1]}"
+        if extra_words:
+            have = p.lower()
+            add = [w for w in extra_words if w.lower() not in have]
+            if add:
+                p = f"{p}, {', '.join(add)}"
         if self.use_quality() and KINDS[self.kind]["quality"]:
             p = f"{p}, {KINDS[self.kind]['quality']}"
         name = self.lora.currentData()
@@ -1170,6 +1211,10 @@ class MainWindow(QMainWindow):
         self.lms_model.setCurrentText(s.value("lms_model", ""))
         self.auto_unload.setChecked(s.value("auto_unload", "true") == "true")
         self.notify_done.setChecked(s.value("notify_done", "true") == "true")
+        self.endless.setChecked(s.value("endless", "false") == "true")
+        self.vary.setChecked(s.value("vary", "false") == "true")
+        self.vary_style.setChecked(s.value("vary_style", "false") == "true")
+        # スリープ・シャットダウンは毎回選び直す（うっかり防止のため保存しない）
         self.lms_cli.edit.setText(s.value("lms_cli", DEFAULT_LMS_CLI))
         self.lora_dir.edit.setText(s.value("lora_dir", DEFAULT_LORA_DIR))
         self.lora_weight.setValue(float(s.value("lora_weight", 0.8)))
@@ -1196,6 +1241,9 @@ class MainWindow(QMainWindow):
         s.setValue("lms_model", self.lms_model.currentText())
         s.setValue("auto_unload", "true" if self.auto_unload.isChecked() else "false")
         s.setValue("notify_done", "true" if self.notify_done.isChecked() else "false")
+        s.setValue("endless", "true" if self.endless.isChecked() else "false")
+        s.setValue("vary", "true" if self.vary.isChecked() else "false")
+        s.setValue("vary_style", "true" if self.vary_style.isChecked() else "false")
         s.setValue("lms_cli", self.lms_cli.edit.text())
         s.setValue("lora_dir", self.lora_dir.edit.text())
         s.setValue("lora", self.lora.currentData() or "")
@@ -1229,25 +1277,55 @@ class MainWindow(QMainWindow):
         self.remember_trigger()
         os.makedirs(self.outdir.text(), exist_ok=True)
         self.save_settings()
-        self.remaining = self.count.value()
+        self.cancel_after_action()
+        self.is_endless = self.endless.isChecked()
+        self.batch_total = 0 if self.is_endless else self.count.value()
+        self.remaining = 1  # 動いている間は 1（止めたら 0）
         self.done_count = 0
+        self.failed_count = 0
+        self.consec_fail = 0
+        self.slot = 0
+        self.retry_used = False
+        self.user_stopped = False
         self.base_seed = random.randint(0, 2_147_483_647) if self.seed_random.isChecked() else self.seed.value()
-        self.batch_total = self.count.value()
         self.batch_started = datetime.now()
         self.img_times = []
+        self.pick_variation()
         self.tick.start()
         self.gen_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.run_one()
 
+    def pick_variation(self):
+        """おまかせバリエーション：この1枚に足す言葉と画風を決める（やり直しのときは同じものを使う）"""
+        self.slot_words, self.slot_word_labels, self.slot_style = [], [], None
+        if not self.vary.isChecked():
+            return
+        for title, words in random.sample(PROMPT_HELPERS, 2):
+            ja, en = random.choice(words)
+            self.slot_words.append(en)
+            self.slot_word_labels.append(ja)
+        if self.vary_style.isChecked() and self.current_style() < 0:
+            self.slot_style = random.randrange(len(STYLES))
+
+    def slot_label(self):
+        return f"{self.slot + 1}枚目" if self.is_endless else f"{self.slot + 1}/{self.batch_total}"
+
     def run_one(self):
-        seed = (self.base_seed + self.done_count) % 2_147_483_647
+        try:
+            free_gb = shutil.disk_usage(self.outdir.text()).free / 1024 ** 3
+        except OSError:
+            free_gb = 999
+        if free_gb < MIN_FREE_GB:
+            self.finish_batch(f"保存先の空きが少なくなったので止めました（残り {free_gb:.1f}GB）")
+            return
+        seed = (self.base_seed + self.slot) % 2_147_483_647
         w, h = self.size.currentText().split("x")
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.current_out = os.path.join(self.outdir.text(), f"{stamp}_s{seed}.png")
-        full = self.full_prompt()
+        full = self.full_prompt(extra_words=self.slot_words, style_idx=self.slot_style)
         neg = self.full_negative()
-        st = self.current_style()
+        st = self.current_style() if self.slot_style is None else self.slot_style
         self.current_meta = {
             "japanese": self.ja.toPlainText().strip(),
             "prompt": self.prompt.toPlainText().strip(),
@@ -1262,6 +1340,7 @@ class MainWindow(QMainWindow):
             "steps": self.steps.value(),
             "cfg_scale": self.cfg.value(),
             "seed": seed,
+            "variation": self.slot_word_labels,
             "model": os.path.basename(self.model_path()),
             "created": datetime.now().isoformat(timespec="seconds"),
         }
@@ -1295,15 +1374,19 @@ class MainWindow(QMainWindow):
             self.current_meta["lora_weight"] = round(self.lora_weight.value(), 2)
             self.current_meta["lora_trigger"] = self.lora_trigger.text().strip()
 
-        total = self.count.value()
-        self.status.setText(f"生成中… {self.done_count + 1}/{total}（シード {seed}）")
-        self.log.appendPlainText(f"\n===== {self.done_count + 1}/{total}  seed={seed} =====\n{full}")
+        again = "（やり直し）" if self.retry_used else ""
+        self.status.setText(f"生成中… {self.slot_label()}{again}（シード {seed}）")
+        self.log.appendPlainText(f"\n===== {self.slot_label()}{again}  seed={seed} =====\n{full}")
+        if self.slot_word_labels or self.slot_style is not None:
+            vs = "・".join(self.slot_word_labels + ([STYLES[self.slot_style][0]] if self.slot_style is not None else []))
+            self.log.appendPlainText(f"[おまかせ] {vs}")
         if prepared:
             self.log.appendPlainText(f"[元画像] {init_src}（変化の強さ {self.strength.value():.2f}）")
         self.started_at = datetime.now()
         self.phase = "load"
         self.step_cur, self.step_total, self.sec_per_it = 0, 0, None
         self.sampling_started_at = None
+        self.last_output_at = datetime.now()
         self.update_progress()
 
         self.proc = QProcess(self)
@@ -1316,6 +1399,7 @@ class MainWindow(QMainWindow):
     def on_output(self):
         data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
         data = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", data)  # 進捗バーの制御文字を消す
+        self.last_output_at = datetime.now()
         for line in data.replace("\r", "\n").splitlines():
             if not line.strip():
                 continue
@@ -1337,6 +1421,7 @@ class MainWindow(QMainWindow):
     def on_error(self, err):
         if err == QProcess.FailedToStart:
             self.log.appendPlainText("sd-cli を起動できませんでした。パスと実行権限を確認してください。")
+            self.remaining = 0
             self.finish_batch("起動に失敗しました")
 
     def on_finished(self, code, _status):
@@ -1353,26 +1438,65 @@ class MainWindow(QMainWindow):
             self.show_image(self.current_out)
             self.add_history(self.current_out, top=True)
             self.done_count += 1
-            self.remaining -= 1
-            if self.remaining > 0:
-                self.run_one()
-                return
-            self.finish_batch(f"完了しました（{self.done_count}枚）")
-        elif self.remaining > 0:
-            self.finish_batch(f"失敗しました（終了コード {code}）。ログを確認してください")
+            self.consec_fail = 0
+            self.next_slot()
+            return
+        if self.remaining <= 0 or self.user_stopped:
+            return
+        # ---- 失敗したとき ----
+        self.log.appendPlainText(f"[失敗] {self.slot_label()} が失敗しました（終了コード {code}）")
+        if not self.retry_used:
+            self.retry_used = True
+            self.status.setText(f"失敗したので、{RETRY_WAIT_SEC}秒待ってからやり直します…")
+            self.log.appendPlainText(f"[やり直し] GPUが落ち着くまで {RETRY_WAIT_SEC}秒待ちます")
+            QTimer.singleShot(RETRY_WAIT_SEC * 1000, self.retry_current)
+            return
+        self.failed_count += 1
+        self.consec_fail += 1
+        self.log.appendPlainText(f"[飛ばす] やり直しても失敗したので、{self.slot_label()} は飛ばします")
+        if self.consec_fail >= MAX_CONSEC_FAIL:
+            self.finish_batch(f"{MAX_CONSEC_FAIL}枚続けて失敗したので止めました（完成 {self.done_count}枚）。"
+                              "パソコンを再起動してから試してください")
+            return
+        QTimer.singleShot(RETRY_WAIT_SEC * 1000, self.next_slot)
+
+    def retry_current(self):
+        if self.remaining > 0 and not self.user_stopped:
+            self.run_one()
+
+    def next_slot(self):
+        if self.remaining <= 0 or self.user_stopped:
+            return
+        self.slot += 1
+        self.retry_used = False
+        if not self.is_endless and self.slot >= self.batch_total:
+            extra = f"、失敗 {self.failed_count}枚" if self.failed_count else ""
+            self.finish_batch(f"完了しました（{self.done_count}枚{extra}）")
+            return
+        self.pick_variation()
+        self.run_one()
 
     def stop(self):
         self.remaining = 0
+        self.user_stopped = True
         if self.proc and self.proc.state() != QProcess.NotRunning:
             self.proc.kill()
-        self.finish_batch("止めました")
+            self.proc.waitForFinished(3000)
+        self.finish_batch(f"止めました（完成 {getattr(self, 'done_count', 0)}枚）")
 
     def update_progress(self):
-        if not getattr(self, "batch_total", 0) or not self.tick.isActive():
+        if not self.tick.isActive() or not hasattr(self, "slot"):
             return
         now = datetime.now()
         elapsed_img = (now - self.started_at).total_seconds()
-        done = self.done_count
+        # 何も出力しないまま長い時間たったら、止まったとみなしてやり直す
+        if (self.proc and self.proc.state() != QProcess.NotRunning
+                and (now - self.last_output_at).total_seconds() > HANG_LIMIT_SEC):
+            self.log.appendPlainText(f"[注意] {HANG_LIMIT_SEC // 60}分間反応がないので止めます")
+            self.last_output_at = now
+            self.proc.kill()
+            return
+        done = self.slot
         total = self.batch_total
         if self.phase == "sample" and self.step_total:
             frac = 0.1 + 0.85 * self.step_cur / self.step_total
@@ -1383,9 +1507,14 @@ class MainWindow(QMainWindow):
         else:
             frac = 0.03
             phase_txt = "モデルを読み込んでいます"
-        overall = (done + frac) / total
-        self.progress.setValue(int(overall * 1000))
-        self.progress.setFormat(f"{done + 1}/{total} 枚目　{int(overall * 100)}%")
+        if self.is_endless:
+            self.progress.setValue(int(frac * 1000))
+            self.progress.setFormat(f"{done + 1}枚目（止めるまで）　完成 {self.done_count}枚")
+            total = done + 1
+        else:
+            overall = (done + frac) / total
+            self.progress.setValue(int(overall * 1000))
+            self.progress.setFormat(f"{done + 1}/{total} 枚目　{int(overall * 100)}%")
 
         # 残り時間の目安
         left_imgs = total - done - 1
@@ -1399,8 +1528,13 @@ class MainWindow(QMainWindow):
             eta = max(est_img - elapsed_img, 0) + est_img * left_imgs
         all_elapsed = (now - self.batch_started).total_seconds()
         txt = f"{phase_txt}　経過 {fmt_time(all_elapsed)}"
-        if eta is not None:
+        if self.is_endless:
+            if self.img_times:
+                txt += f"　1枚 約{fmt_time(sum(self.img_times) / len(self.img_times))}"
+        elif eta is not None:
             txt += f"　残り 約{fmt_time(eta)}"
+        if self.failed_count:
+            txt += f"　失敗 {self.failed_count}枚"
         self.eta.setText(txt)
 
     def notify(self, title, body):
@@ -1426,11 +1560,55 @@ class MainWindow(QMainWindow):
         if was_running and getattr(self, "batch_started", None):
             total_sec = (datetime.now() - self.batch_started).total_seconds()
             self.eta.setText(f"{msg}　かかった時間 {fmt_time(total_sec)}")
-            if self.done_count and self.done_count >= self.batch_total:
+            if not self.is_endless and self.slot >= self.batch_total:
                 self.progress.setValue(1000)
                 self.progress.setFormat("完了")
-            if msg != "止めました":
+            if not self.user_stopped:
                 self.notify(APP_NAME, f"{msg}（{fmt_time(total_sec)}）")
+                self.schedule_after_action()
+
+    # ---------- 終わったらスリープ・シャットダウン ----------
+    def schedule_after_action(self):
+        action = self.after_done.currentData()
+        if action not in ("suspend", "poweroff"):
+            return
+        word = "スリープ" if action == "suspend" else "シャットダウン"
+        self.after_left = 60
+        self.after_action = action
+        self.after_box = QMessageBox(self)
+        self.after_box.setWindowTitle(APP_NAME)
+        self.after_box.setIcon(QMessageBox.Information)
+        self.after_box.setStandardButtons(QMessageBox.Cancel)
+        self.after_box.button(QMessageBox.Cancel).setText(f"{word}をやめる")
+        self.after_box.setText(f"作り終わりました。{self.after_left}秒後にパソコンを{word}します。")
+        self.after_box.rejected.connect(self.cancel_after_action)
+        self.after_box.open()
+        self.after_timer = QTimer(self)
+        self.after_timer.setInterval(1000)
+        self.after_timer.timeout.connect(lambda: self.after_tick(word))
+        self.after_timer.start()
+        self.log.appendPlainText(f"[終了後] 60秒後に{word}します")
+
+    def after_tick(self, word):
+        self.after_left -= 1
+        if self.after_left > 0:
+            self.after_box.setText(f"作り終わりました。{self.after_left}秒後にパソコンを{word}します。")
+            return
+        self.after_timer.stop()
+        self.after_box.done(0)
+        self.save_settings()
+        self.log.appendPlainText(f"[終了後] {word}します")
+        ok = QProcess.startDetached("systemctl", [self.after_action])
+        if not ok:
+            self.log.appendPlainText(f"[終了後] {word}できませんでした（systemctl が使えません）")
+        self.after_done.setCurrentIndex(0)  # 次に起動したときに、またすぐ眠らないように
+
+    def cancel_after_action(self, *_):
+        t = getattr(self, "after_timer", None)
+        if t and t.isActive():
+            t.stop()
+            self.log.appendPlainText("[終了後] スリープ・シャットダウンをやめました")
+            self.status.setText("スリープ・シャットダウンをやめました")
 
     # ================= 表示・履歴・条件 =================
     @staticmethod
