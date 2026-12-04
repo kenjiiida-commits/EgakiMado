@@ -14,22 +14,24 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sys
+from datetime import timedelta
 from datetime import datetime
 
 from PySide6.QtCore import QByteArray, QFile, QProcess, QSettings, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtGui import QDesktopServices, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QInputDialog, QMenu, QScrollArea, QToolButton,
+    QFileDialog, QFormLayout, QGroupBox, QInputDialog, QMenu, QScrollArea, QToolButton,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
 APP_NAME = "えがき窓"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 HOME = os.path.expanduser("~")
 DEFAULT_SD_CLI = os.path.join(HOME, "stable-diffusion.cpp/build/bin/sd-cli")
 DEFAULT_MODELS_DIR = os.path.join(HOME, "sd-models")
@@ -93,6 +95,51 @@ SOUND_FILES = (
     "/usr/share/sounds/freedesktop/stereo/bell.oga",
     "/usr/share/sounds/Yaru/stereo/complete.oga",
 )
+
+
+def scan_images(root):
+    """保存先と、その1つ下のフォルダ（日付フォルダ）にある png を、新しい順に返す"""
+    found = []
+    if not os.path.isdir(root):
+        return found
+    root = os.path.normpath(root)
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        if os.path.normpath(dirpath) != root:
+            dirs[:] = []  # 2段目より深くは見ない
+        for f in files:
+            if f.lower().endswith(".png") and not f.startswith("."):
+                pth = os.path.join(dirpath, f)
+                try:
+                    found.append((os.path.getmtime(pth), pth))
+                except OSError:
+                    pass
+    found.sort(reverse=True)
+    return [pth for _, pth in found]
+
+
+def make_thumb(path, size=140):
+    """大きな画像でも速くサムネイルを作る（読み込むときに縮小する）"""
+    r = QImageReader(path)
+    r.setAutoTransform(True)
+    sz = r.size()
+    if sz.isValid():
+        r.setScaledSize(sz.scaled(size, size, Qt.KeepAspectRatio))
+    img = r.read()
+    return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+
+
+def image_day(path, meta):
+    """画像を作った日（YYYY-MM-DD）"""
+    if meta and meta.get("created"):
+        return meta["created"][:10]
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d")
+    except OSError:
+        return ""
+
+
+DATE_FILTERS = [("すべての日", None), ("今日", 0), ("昨日から", 1), ("この7日間", 6), ("この30日間", 29)]
 
 
 def fmt_time(sec):
@@ -353,6 +400,581 @@ class CompareDialog(QDialog):
                 lab.setPixmap(pix.scaled(lab.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
 
+# ================= はじめての準備 =================
+BUILD_PKGS = ["build-essential", "libvulkan-dev", "glslc", "spirv-headers", "git", "cmake",
+              "mesa-vulkan-drivers"]
+SDCPP_DIR = os.path.join(HOME, "stable-diffusion.cpp")
+SDCPP_URL = "https://github.com/leejet/stable-diffusion.cpp"
+BUILD_SCRIPT = r"""set -e
+cd "$HOME"
+if [ -d stable-diffusion.cpp/.git ]; then
+  echo ">>> 最新版に更新します"
+  cd stable-diffusion.cpp
+  git pull
+  git submodule update --init --recursive
+else
+  echo ">>> ダウンロードします"
+  git clone --recursive %s
+  cd stable-diffusion.cpp
+fi
+mkdir -p build
+cd build
+echo ">>> 準備（cmake）"
+cmake .. -DSD_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+echo ">>> 組み立て（ビルド）。10分ほどかかります"
+cmake --build . --config Release -j "$(nproc)"
+echo ">>> できました: $PWD/bin/sd-cli"
+""" % SDCPP_URL
+
+HF = "https://huggingface.co/"
+RECOMMENDED_MODELS = [
+    ("⚡ 速い・お試し（最初の1つにおすすめ）", "SDXL-Turbo", "sd_xl_turbo_1.0_fp16.safetensors",
+     HF + "stabilityai/sdxl-turbo/resolve/main/sd_xl_turbo_1.0_fp16.safetensors", 6.94),
+    ("⚡ 速くてきれい・万能", "DreamShaper XL Lightning", "DreamShaperXL_Lightning-SFW.safetensors",
+     HF + "Lykon/dreamshaper-xl-lightning/resolve/main/DreamShaperXL_Lightning-SFW.safetensors", 6.94),
+    ("🎨 アニメ", "Animagine XL 4.0", "animagine-xl-4.0-opt.safetensors",
+     HF + "cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors", 6.94),
+    ("📷 写真（時間はかかるがきれい）", "RealVisXL V5.0", "RealVisXL_V5.0_fp16.safetensors",
+     HF + "SG161222/RealVisXL_V5.0/resolve/main/RealVisXL_V5.0_fp16.safetensors", 6.94),
+]
+
+
+def missing_packages(pkgs):
+    missing = []
+    for pkg in pkgs:
+        try:
+            r = subprocess.run(["dpkg-query", "-W", "-f=${Status}", pkg],
+                               capture_output=True, text=True, timeout=10)
+            if "install ok installed" not in r.stdout:
+                missing.append(pkg)
+        except (OSError, subprocess.SubprocessError):
+            missing.append(pkg)
+    return missing
+
+
+class SetupDialog(QDialog):
+    """はじめての準備：パッケージ → sd-cli のビルド → モデルのダウンロード → テスト"""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle(f"{APP_NAME} — はじめての準備")
+        self.resize(820, 860)
+        self.proc = None
+        self.reply = None
+        self.dl_queue = []
+        self.dl_file = None
+
+        lay = QVBoxLayout(self)
+        intro = QLabel("画像を作るには、①部品 ②画像生成の本体（sd-cli）③モデル の3つが必要です。"
+                       "上から順番にボタンを押してください。✅ になっていれば済んでいます。")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        # ① パッケージ
+        g1 = QGroupBox("① 必要な部品（パッケージ）")
+        l1 = QHBoxLayout(g1)
+        self.s1 = QLabel("")
+        self.s1.setWordWrap(True)
+        self.b1 = QPushButton("入れる（パスワードを聞かれます）")
+        self.b1.clicked.connect(self.install_packages)
+        l1.addWidget(self.s1, 1)
+        l1.addWidget(self.b1)
+        lay.addWidget(g1)
+
+        # ② sd-cli
+        g2 = QGroupBox("② 画像生成の本体（stable-diffusion.cpp の sd-cli）")
+        l2 = QHBoxLayout(g2)
+        self.s2 = QLabel("")
+        self.s2.setWordWrap(True)
+        self.b2 = QPushButton("作る（10分ほど）")
+        self.b2.clicked.connect(self.build_sdcli)
+        l2.addWidget(self.s2, 1)
+        l2.addWidget(self.b2)
+        lay.addWidget(g2)
+
+        # ③ モデル
+        g3 = QGroupBox("③ モデル（絵の描き方を覚えたファイル。1つ約7GB）")
+        l3 = QVBoxLayout(g3)
+        self.model_checks = []
+        for label, name, fname, url, gb in RECOMMENDED_MODELS:
+            cb = QCheckBox()
+            cb.setProperty("fname", fname)
+            cb.setProperty("url", url)
+            cb.setProperty("gb", gb)
+            cb.setProperty("label", f"{label}：{name}（{gb:.1f}GB）")
+            l3.addWidget(cb)
+            self.model_checks.append(cb)
+        r3 = QHBoxLayout()
+        self.s3 = QLabel("")
+        self.s3.setWordWrap(True)
+        self.b3 = QPushButton("チェックしたものをダウンロード")
+        self.b3.clicked.connect(self.download_models)
+        open_web = QPushButton("ブラウザで探す")
+        open_web.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(HF + "models?other=base_model:stabilityai/stable-diffusion-xl-base-1.0")))
+        r3.addWidget(self.s3, 1)
+        r3.addWidget(open_web)
+        r3.addWidget(self.b3)
+        l3.addLayout(r3)
+        lay.addWidget(g3)
+
+        # ④ LM Studio
+        g4 = QGroupBox("④ 日本語で指示する（なくても使えます）")
+        l4 = QHBoxLayout(g4)
+        self.s4 = QLabel("")
+        self.s4.setWordWrap(True)
+        b4a = QPushButton("つながるか確かめる")
+        b4a.clicked.connect(self.check_lms)
+        b4b = QPushButton("LM Studio のページ")
+        b4b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://lmstudio.ai/")))
+        l4.addWidget(self.s4, 1)
+        l4.addWidget(b4a)
+        l4.addWidget(b4b)
+        lay.addWidget(g4)
+
+        # ⑤ テスト
+        g5 = QGroupBox("⑤ ためしに1枚作る")
+        l5 = QHBoxLayout(g5)
+        self.s5 = QLabel("①〜③が ✅ になったら、ためしに猫の絵を1枚作ってみましょう。")
+        self.s5.setWordWrap(True)
+        self.b5 = QPushButton("▶ テストで1枚作る")
+        self.b5.clicked.connect(self.test_generate)
+        l5.addWidget(self.s5, 1)
+        l5.addWidget(self.b5)
+        lay.addWidget(g5)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(True)
+        self.bar.setFormat("")
+        lay.addWidget(self.bar)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(3000)
+        lay.addWidget(self.log, 1)
+        bottom = QHBoxLayout()
+        self.never = QCheckBox("起動したときに、この画面を自動で開かない")
+        self.never.setChecked(main.settings.value("setup_never", "0") == "1")
+        self.cancel_b = QPushButton("中止")
+        self.cancel_b.setEnabled(False)
+        self.cancel_b.clicked.connect(self.cancel_work)
+        close_b = QPushButton("閉じる")
+        close_b.clicked.connect(self.close)
+        bottom.addWidget(self.never, 1)
+        bottom.addWidget(self.cancel_b)
+        bottom.addWidget(close_b)
+        lay.addLayout(bottom)
+        self.net = QNetworkAccessManager(self)
+        self.refresh()
+        QTimer.singleShot(200, self.check_lms)
+
+    # ---------- 状態の確認 ----------
+    def sdcli_path(self):
+        return os.path.join(SDCPP_DIR, "build", "bin", "sd-cli")
+
+    def refresh(self):
+        busy = self.busy()
+        miss = missing_packages(BUILD_PKGS)
+        self.s1.setText("✅ そろっています" if not miss else f"❌ 足りない部品：{' '.join(miss)}")
+        self.b1.setEnabled(bool(miss) and not busy)
+        cli = self.main.sd_cli.text()
+        have_cli = os.path.isfile(cli) or os.path.isfile(self.sdcli_path())
+        self.s2.setText(f"✅ あります：{cli if os.path.isfile(cli) else self.sdcli_path()}" if have_cli
+                        else "❌ まだありません（①が済んでから押してください）")
+        self.b2.setText("最新版に作り直す" if have_cli else "作る（10分ほど）")
+        self.b2.setEnabled(not busy and not miss)
+        mdir = self.main.models_dir.text()
+        have_any = False
+        for cb in self.model_checks:
+            exists = os.path.isfile(os.path.join(mdir, cb.property("fname")))
+            have_any |= exists
+            cb.setText(("✅ " if exists else "") + cb.property("label") + ("　入っています" if exists else ""))
+            cb.setEnabled(not exists and not busy)
+            if exists:
+                cb.setChecked(False)
+        have_models = self.main.model_combo.count() > 0 and bool(self.main.model_combo.itemData(0))
+        try:
+            free = shutil.disk_usage(mdir if os.path.isdir(mdir) else HOME).free / 1024 ** 3
+        except OSError:
+            free = 0
+        self.s3.setText(("✅ モデルがあります" if have_models or have_any else "❌ まだありません（まずは SDXL-Turbo がおすすめ）")
+                        + f"　保存先: {mdir}（空き {free:.0f}GB）")
+        self.b3.setEnabled(not busy)
+        self.b5.setEnabled(not busy and have_cli and (have_models or have_any))
+
+    def busy(self):
+        return bool((self.proc and self.proc.state() != QProcess.NotRunning) or self.reply)
+
+    def set_busy(self, on):
+        self.cancel_b.setEnabled(on)
+        self.refresh()
+
+    def say(self, text):
+        self.log.appendPlainText(text)
+
+    # ---------- ① パッケージ ----------
+    def install_packages(self):
+        miss = missing_packages(BUILD_PKGS)
+        if not miss:
+            self.refresh()
+            return
+        if not shutil.which("pkexec"):
+            self.say("pkexec がないため、ターミナルで次を実行してください:")
+            self.say("sudo apt install " + " ".join(miss))
+            return
+        self.say(">>> 部品を入れます: " + " ".join(miss))
+        self.bar.setRange(0, 0)
+        self.run_proc("pkexec", ["sh", "-c", "apt-get update && apt-get install -y " + " ".join(miss)],
+                      self.after_packages)
+
+    def after_packages(self, code):
+        self.bar.setRange(0, 1000)
+        if code == 0:
+            self.say(">>> 部品を入れ終わりました")
+            self.bar.setValue(1000)
+            self.bar.setFormat("① 完了")
+        else:
+            self.say(f">>> うまくいきませんでした（{code}）。パスワードの画面を閉じた場合は、もう一度押してください")
+
+    # ---------- ② ビルド ----------
+    def build_sdcli(self):
+        if os.path.isfile(self.sdcli_path()) and QMessageBox.question(
+                self, "作り直す", "sd-cli を最新版に作り直しますか？\n（今のものは作り終わるまでそのまま使えます）") != QMessageBox.Yes:
+            return
+        self.bar.setValue(0)
+        self.bar.setFormat("② ダウンロード中…")
+        self.run_proc("bash", ["-c", BUILD_SCRIPT], self.after_build)
+
+    def after_build(self, code):
+        if code == 0 and os.path.isfile(self.sdcli_path()):
+            self.main.sd_cli.edit.setText(self.sdcli_path())
+            self.main.save_settings()
+            self.bar.setValue(1000)
+            self.bar.setFormat("② 完了")
+            self.say(">>> sd-cli ができました。設定にも入れておきました")
+        else:
+            self.bar.setFormat("② 失敗")
+            self.say(f">>> 作れませんでした（{code}）。上のログの最後の20行ほどを、詳しい人に見せてください")
+
+    # ---------- 共通：プロセス ----------
+    def run_proc(self, prog, args, done):
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.MergedChannels)
+        self.proc.readyReadStandardOutput.connect(self.on_proc_output)
+        self.proc.finished.connect(lambda code, _s: (self.set_busy(False), done(code)))
+        self.proc.errorOccurred.connect(
+            lambda e: (self.say(f">>> {prog} を起動できませんでした"), self.set_busy(False))
+            if e == QProcess.FailedToStart else None)
+        self.proc.start(prog, args)
+        self.set_busy(True)
+
+    def on_proc_output(self):
+        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        for line in data.replace("\r", "\n").splitlines():
+            if not line.strip():
+                continue
+            self.say(line)
+            m = re.search(r"\[\s*(\d+)%\]", line)
+            if m:
+                pct = int(m.group(1))
+                self.bar.setValue(pct * 10)
+                self.bar.setFormat(f"② 組み立て中 {pct}%")
+            elif "Receiving objects" in line or "Cloning" in line:
+                self.bar.setFormat("② ダウンロード中…")
+
+    # ---------- ③ モデルのダウンロード ----------
+    def download_models(self):
+        picks = [cb for cb in self.model_checks if cb.isChecked() and cb.isEnabled()]
+        if not picks:
+            QMessageBox.information(self, "モデル", "ダウンロードするモデルにチェックを入れてください。")
+            return
+        mdir = self.main.models_dir.text()
+        os.makedirs(mdir, exist_ok=True)
+        need = sum(cb.property("gb") for cb in picks) + 2
+        free = shutil.disk_usage(mdir).free / 1024 ** 3
+        if free < need:
+            QMessageBox.warning(self, "モデル", f"空きが足りません（必要 約{need:.0f}GB、空き {free:.0f}GB）。")
+            return
+        self.dl_queue = [(cb.property("url"), os.path.join(mdir, cb.property("fname")), cb.property("label"))
+                         for cb in picks]
+        self.next_download()
+
+    def next_download(self):
+        if not self.dl_queue:
+            self.say(">>> ダウンロードが終わりました")
+            self.main.refresh_models()
+            self.set_busy(False)
+            return
+        url, dest, label = self.dl_queue.pop(0)
+        self.dl_dest = dest
+        self.dl_label = label
+        self.dl_started = datetime.now()
+        self.dl_file = open(dest + ".part", "wb")
+        self.say(f">>> ダウンロード開始: {label}")
+        req = QNetworkRequest(QUrl(url))
+        req.setRawHeader(b"User-Agent", f"EgakiMado/{APP_VERSION}".encode())
+        req.setAttribute(QNetworkRequest.RedirectPolicyAttribute, QNetworkRequest.NoLessSafeRedirectPolicy)
+        self.reply = self.net.get(req)
+        self.reply.readyRead.connect(self.on_dl_data)
+        self.reply.downloadProgress.connect(self.on_dl_progress)
+        self.reply.finished.connect(self.on_dl_finished)
+        self.set_busy(True)
+
+    def on_dl_data(self):
+        if self.reply and self.dl_file:
+            self.dl_file.write(bytes(self.reply.readAll()))
+
+    def on_dl_progress(self, got, total):
+        if total > 0:
+            self.bar.setValue(int(got * 1000 / total))
+            sec = max((datetime.now() - self.dl_started).total_seconds(), 0.1)
+            speed = got / sec
+            left = (total - got) / speed if speed > 0 else 0
+            self.bar.setFormat(f"③ {self.dl_label[:24]}… {got / 1024 ** 3:.2f}/{total / 1024 ** 3:.2f}GB"
+                               f"　{speed / 1024 ** 2:.1f}MB/秒　残り 約{fmt_time(left)}")
+
+    def on_dl_finished(self):
+        reply, self.reply = self.reply, None
+        self.on_dl_data_from(reply)
+        self.dl_file.close()
+        self.dl_file = None
+        err = reply.error()
+        status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+        reply.deleteLater()
+        part = self.dl_dest + ".part"
+        if err == QNetworkReply.NoError and (status in (None, 200)):
+            os.replace(part, self.dl_dest)
+            self.say(f">>> できました: {os.path.basename(self.dl_dest)}")
+            self.bar.setValue(1000)
+            self.main.refresh_models(keep=self.dl_dest)
+            self.next_download()
+            return
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        self.bar.setValue(0)
+        self.bar.setFormat("③ ダウンロードできませんでした")
+        if err == QNetworkReply.OperationCanceledError:
+            self.say(">>> ダウンロードを中止しました")
+        else:
+            self.say(f">>> ダウンロードできませんでした（{status or ''} {reply.errorString()}）。"
+                     "「ブラウザで探す」から手でダウンロードして、モデルフォルダに入れてください")
+        self.dl_queue = []
+        self.set_busy(False)
+
+    def on_dl_data_from(self, reply):
+        if self.dl_file:
+            self.dl_file.write(bytes(reply.readAll()))
+
+    # ---------- ④ LM Studio ----------
+    def check_lms(self):
+        req = QNetworkRequest(QUrl(self.main.lms_base() + "/v1/models"))
+        req.setTransferTimeout(3000)
+        r = self.net.get(req)
+
+        def done():
+            if r.error() == QNetworkReply.NoError:
+                self.s4.setText("✅ LM Studio のサーバーにつながりました。日本語で指示できます")
+            else:
+                self.s4.setText("— LM Studio のサーバーにつながりません。使うときは LM Studio を開いて、"
+                                "「Developer」画面でサーバーを起動してください（英語でプロンプトを書くならなくても大丈夫です）")
+            r.deleteLater()
+        r.finished.connect(done)
+
+    # ---------- ⑤ テスト ----------
+    def test_generate(self):
+        self.main.refresh_models()
+        combo = self.main.model_combo
+        idx = next((i for i in range(combo.count()) if "turbo" in (combo.itemData(i) or "").lower()), 0)
+        combo.setCurrentIndex(idx)
+        if not os.path.isfile(self.main.sd_cli.text()) and os.path.isfile(self.sdcli_path()):
+            self.main.sd_cli.edit.setText(self.sdcli_path())
+        self.main.init_box.set_path("")
+        self.main.lora.setCurrentIndex(0)
+        self.main.prompt.setPlainText("a cute cat sitting on a desk, watercolor")
+        self.main.endless.setChecked(False)
+        self.main.count.setValue(1)
+        self.main.tabs.setCurrentIndex(0)
+        self.close()
+        self.main.start_batch()
+
+    # ---------- 中止・閉じる ----------
+    def cancel_work(self):
+        if self.reply:
+            self.reply.abort()
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            self.proc.kill()
+            self.say(">>> 中止しました")
+
+    def closeEvent(self, e):
+        if self.busy():
+            if QMessageBox.question(self, "閉じる", "作業中です。中止して閉じますか？") != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.cancel_work()
+        self.main.settings.setValue("setup_never", "1" if self.never.isChecked() else "0")
+        super().closeEvent(e)
+
+
+REVIEW_PERIODS = [("最後にまとめて作った分", "batch"), ("今日", 0), ("昨日から", 1),
+                  ("この7日間", 6), ("★お気に入り", "fav"), ("すべて", None)]
+
+
+class ReviewDialog(QDialog):
+    """作った画像を大きく1枚ずつ見返す。←→で移動、Fで★、Deleteで削除、スペースでスライドショー"""
+
+    def __init__(self, main, period="batch"):
+        super().__init__(main)
+        self.main = main
+        self.setWindowTitle(f"{APP_NAME} — 見返し")
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.resize(1200, 850)
+        self.paths, self.idx = [], 0
+
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.period = QComboBox()
+        for label, key in REVIEW_PERIODS:
+            self.period.addItem(label, key)
+        self.period.currentIndexChanged.connect(self.reload)
+        self.counter = QLabel("")
+        self.counter.setStyleSheet("font-size:15px; font-weight:bold;")
+        copy_btn = QPushButton("★をフォルダにコピー…")
+        copy_btn.setToolTip("この一覧の中で★を付けた画像を、選んだフォルダにまとめてコピーします")
+        copy_btn.clicked.connect(lambda: self.main.copy_favorites([p for p in self.paths if self.main.is_fav(p)]))
+        top.addWidget(QLabel("見る範囲"))
+        top.addWidget(self.period)
+        top.addStretch(1)
+        top.addWidget(self.counter)
+        top.addStretch(1)
+        top.addWidget(copy_btn)
+        lay.addLayout(top)
+
+        self.img = QLabel("")
+        self.img.setAlignment(Qt.AlignCenter)
+        self.img.setMinimumSize(400, 400)
+        self.img.setStyleSheet("background:#111; color:#aaa; border-radius:6px;")
+        lay.addWidget(self.img, 1)
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        self.info.setMaximumHeight(90)
+        self.info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.info)
+
+        bot = QHBoxLayout()
+        prev_b = QPushButton("◀ 前 (←)")
+        prev_b.clicked.connect(lambda: self.move(-1))
+        next_b = QPushButton("次 (→) ▶")
+        next_b.clicked.connect(lambda: self.move(1))
+        self.fav_b = QPushButton("☆ お気に入り (F)")
+        self.fav_b.clicked.connect(self.toggle_fav)
+        del_b = QPushButton("🗑 削除 (Delete)")
+        del_b.clicked.connect(self.delete_current)
+        self.play_b = QPushButton("▶ スライドショー (スペース)")
+        self.play_b.setCheckable(True)
+        self.play_b.toggled.connect(self.toggle_play)
+        self.interval = QSpinBox()
+        self.interval.setRange(1, 30)
+        self.interval.setValue(3)
+        self.interval.setSuffix(" 秒ごと")
+        for wdg in (prev_b, next_b, self.fav_b, del_b, self.play_b, self.interval):
+            wdg.setFocusPolicy(Qt.NoFocus)
+            bot.addWidget(wdg)
+        lay.addLayout(bot)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(lambda: self.move(1, wrap=True))
+        i = self.period.findData(period)
+        self.period.setCurrentIndex(max(i, 0))
+        self.reload()
+
+    def reload(self, *_):
+        cur = self.paths[self.idx] if self.paths else None
+        self.paths = self.main.collect_images(self.period.currentData())
+        self.idx = self.paths.index(cur) if cur in self.paths else 0
+        self.show_current()
+
+    def show_current(self):
+        if not self.paths:
+            self.img.setPixmap(QPixmap())
+            self.img.setText("この範囲には画像がありません。上の「見る範囲」を変えてみてください")
+            self.info.setText("")
+            self.counter.setText("0枚")
+            return
+        self.idx = max(0, min(self.idx, len(self.paths) - 1))
+        path = self.paths[self.idx]
+        pix = QPixmap(path)
+        if pix.isNull():
+            self.img.setText(f"読み込めませんでした: {os.path.basename(path)}")
+        else:
+            self.img.setPixmap(pix.scaled(self.img.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        favs = sum(1 for p in self.paths if self.main.is_fav(p))
+        self.counter.setText(f"{self.idx + 1} / {len(self.paths)}　（★{favs}）")
+        fav = self.main.is_fav(path)
+        self.fav_b.setText("★ お気に入り (F)" if fav else "☆ お気に入り (F)")
+        self.info.setText(self.main.info_text(path))
+
+    def move(self, d, wrap=False):
+        if not self.paths:
+            return
+        n = self.idx + d
+        if wrap:
+            n %= len(self.paths)
+        self.idx = max(0, min(n, len(self.paths) - 1))
+        self.show_current()
+
+    def toggle_fav(self):
+        if self.paths:
+            self.main.toggle_fav(self.paths[self.idx])
+            self.show_current()
+
+    def delete_current(self):
+        if not self.paths:
+            return
+        path = self.paths[self.idx]
+        self.main.delete_images([path])
+        if not os.path.exists(path):
+            self.paths.pop(self.idx)
+            self.show_current()
+
+    def toggle_play(self, on):
+        self.play_b.setText("■ 止める (スペース)" if on else "▶ スライドショー (スペース)")
+        if on:
+            self.timer.start(self.interval.value() * 1000)
+        else:
+            self.timer.stop()
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k in (Qt.Key_Right, Qt.Key_Down, Qt.Key_PageDown):
+            self.move(1)
+        elif k in (Qt.Key_Left, Qt.Key_Up, Qt.Key_PageUp):
+            self.move(-1)
+        elif k == Qt.Key_Home:
+            self.idx = 0
+            self.show_current()
+        elif k == Qt.Key_End:
+            self.idx = len(self.paths) - 1
+            self.show_current()
+        elif k in (Qt.Key_F, Qt.Key_S):
+            self.toggle_fav()
+        elif k == Qt.Key_Delete:
+            self.delete_current()
+        elif k == Qt.Key_Space:
+            self.play_b.toggle()
+        else:
+            super().keyPressEvent(e)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.show_current()
+
+    def closeEvent(self, e):
+        self.timer.stop()
+        super().closeEvent(e)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -377,7 +999,9 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(self.build_main_tab())
         tabs.addTab(scroll, "生成")
+        tabs.addTab(self.build_queue_tab(), "予約")
         tabs.addTab(self.build_settings_tab(), "設定")
+        self.tabs = tabs
 
         # ---------- 中央：プレビュー＋ログ ----------
         center = QWidget()
@@ -430,7 +1054,7 @@ class MainWindow(QMainWindow):
         self.history.setViewMode(QListWidget.IconMode)
         self.history.setIconSize(QSize(140, 140))
         self.history.setResizeMode(QListWidget.Adjust)
-        self.history.setMinimumWidth(180)
+        self.history.setMinimumWidth(220)
         self.history.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.history.setContextMenuPolicy(Qt.CustomContextMenu)
         self.history.customContextMenuRequested.connect(self.history_menu)
@@ -441,6 +1065,26 @@ class MainWindow(QMainWindow):
         hist_box = QWidget()
         hl = QVBoxLayout(hist_box)
         hl.setContentsMargins(0, 0, 0, 0)
+        self.hist_search = QLineEdit()
+        self.hist_search.setPlaceholderText("🔍 プロンプトで検索")
+        self.hist_search.setClearButtonEnabled(True)
+        self.hist_search.textChanged.connect(self.apply_history_filter)
+        hfilter = QHBoxLayout()
+        self.hist_model = QComboBox()
+        self.hist_model.addItem("すべてのモデル", "")
+        self.hist_model.currentIndexChanged.connect(self.apply_history_filter)
+        self.hist_date = QComboBox()
+        for label, days in DATE_FILTERS:
+            self.hist_date.addItem(label, days)
+        self.hist_date.currentIndexChanged.connect(self.apply_history_filter)
+        hfilter.addWidget(self.hist_model, 1)
+        hfilter.addWidget(self.hist_date)
+        self.review_btn = QPushButton("🌅 見返す")
+        self.review_btn.setToolTip("作った画像を大きく1枚ずつ見返します（←→で移動、Fで★、スペースでスライドショー）")
+        self.review_btn.clicked.connect(lambda: self.open_review())
+        self.more_btn = QPushButton("さらに読み込む")
+        self.more_btn.setVisible(False)
+        self.more_btn.clicked.connect(self.load_more_history)
         htool = QHBoxLayout()
         self.fav_only = QPushButton("★だけ")
         self.fav_only.setCheckable(True)
@@ -450,19 +1094,23 @@ class MainWindow(QMainWindow):
         self.compare_btn.setEnabled(False)
         self.compare_btn.setToolTip("Ctrl キーを押しながら2枚クリックして選び、押してください")
         self.compare_btn.clicked.connect(self.compare_selected)
+        htool.addWidget(self.review_btn)
         htool.addWidget(self.fav_only)
         htool.addWidget(self.compare_btn)
         self.hist_count = QLabel("")
         self.hist_count.setStyleSheet("color:#888; font-size:11px;")
         hl.addLayout(htool)
+        hl.addWidget(self.hist_search)
+        hl.addLayout(hfilter)
         hl.addWidget(self.history, 1)
+        hl.addWidget(self.more_btn)
         hl.addWidget(self.hist_count)
 
         split = QSplitter()
         split.addWidget(tabs)
         split.addWidget(center)
         split.addWidget(hist_box)
-        split.setSizes([460, 600, 190])
+        split.setSizes([460, 560, 240])
         self.setCentralWidget(split)
 
         self.load_settings()
@@ -679,6 +1327,16 @@ class MainWindow(QMainWindow):
         btns.addWidget(self.stop_btn, 1)
         form.addRow("寝る前に", self.after_done)
         form.addRow(self._wrap(btns))
+        qrow = QHBoxLayout()
+        self.queue_add_btn = QPushButton("＋ 予約に追加")
+        self.queue_add_btn.setToolTip("今の設定（モデル・プロンプト・枚数など）を予約リストに入れます。\n"
+                                      "いくつか入れてから「予約」タブで順番に実行できます")
+        self.queue_add_btn.clicked.connect(self.queue_add)
+        self.queue_run_btn2 = QPushButton("▶ 予約を実行")
+        self.queue_run_btn2.clicked.connect(self.queue_run)
+        qrow.addWidget(self.queue_add_btn, 1)
+        qrow.addWidget(self.queue_run_btn2, 1)
+        form.addRow(self._wrap(qrow))
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
@@ -694,6 +1352,339 @@ class MainWindow(QMainWindow):
         self.size.currentIndexChanged.connect(self.remember_model_settings)
         return w
 
+    def open_setup(self):
+        dlg = SetupDialog(self)
+        dlg.show()
+
+    def maybe_open_setup(self):
+        if self.settings.value("setup_never", "0") == "1":
+            return
+        no_cli = not os.path.isfile(self.sd_cli.text())
+        no_model = not self.model_path()
+        if no_cli or no_model:
+            self.open_setup()
+
+    def build_queue_tab(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        note = QLabel("「生成」タブで設定を決めて「＋ 予約に追加」を押すと、ここに並びます。\n"
+                      "上から順番に作ります。寝る前に「生成」タブの「寝る前に」でスリープを選んでおくと、"
+                      "全部終わったあとにスリープします。")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666;")
+        self.queue_list = QListWidget()
+        self.queue_list.setWordWrap(True)
+        self.queue_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.queue_list.itemDoubleClicked.connect(lambda it: self.queue_load(self.queue_list.row(it)))
+        r1 = QHBoxLayout()
+        up = QPushButton("↑ 上へ")
+        up.clicked.connect(lambda: self.queue_move(-1))
+        down = QPushButton("↓ 下へ")
+        down.clicked.connect(lambda: self.queue_move(1))
+        load = QPushButton("↩ 入力欄に戻す")
+        load.setToolTip("選んだ予約の設定を「生成」タブに戻します（直して追加し直すとき）")
+        load.clicked.connect(lambda: self.queue_load(self.queue_list.currentRow()))
+        for b in (up, down, load):
+            r1.addWidget(b)
+        r2 = QHBoxLayout()
+        dele = QPushButton("削除")
+        dele.clicked.connect(self.queue_delete)
+        clear_done = QPushButton("終わったものを消す")
+        clear_done.clicked.connect(self.queue_clear_done)
+        clear_all = QPushButton("全部消す")
+        clear_all.clicked.connect(self.queue_clear_all)
+        for b in (dele, clear_done, clear_all):
+            r2.addWidget(b)
+        self.queue_run_btn = QPushButton("▶ 予約を順番に実行")
+        self.queue_run_btn.setMinimumHeight(44)
+        self.queue_run_btn.setStyleSheet("font-size:16px; font-weight:bold;")
+        self.queue_run_btn.clicked.connect(self.queue_run)
+        self.queue_status = QLabel("")
+        self.queue_status.setWordWrap(True)
+        lay.addWidget(note)
+        lay.addWidget(self.queue_list, 1)
+        lay.addLayout(r1)
+        lay.addLayout(r2)
+        lay.addWidget(self.queue_run_btn)
+        lay.addWidget(self.queue_status)
+        self.queue = []
+        self.queue_running = False
+        return w
+
+    # ================= 予約リスト =================
+    def snapshot_job(self):
+        st = self.current_style()
+        return {
+            "model": self.model_path(),
+            "kind": self.kind,
+            "japanese": self.ja.toPlainText().strip(),
+            "prompt": self.prompt.toPlainText().strip(),
+            "negative": self.neg.toPlainText().strip(),
+            "style": STYLES[st][0] if st >= 0 else "",
+            "quality_tags": self.quality_tags.isChecked(),
+            "lora": self.lora.currentData() or "",
+            "lora_weight": round(self.lora_weight.value(), 2),
+            "lora_trigger": self.lora_trigger.text().strip(),
+            "size": self.size.currentText(),
+            "steps": self.steps.value(),
+            "cfg": round(self.cfg.value(), 2),
+            "seed_random": self.seed_random.isChecked(),
+            "seed": self.seed.value(),
+            "count": self.count.value(),
+            "vary": self.vary.isChecked(),
+            "vary_style": self.vary_style.isChecked(),
+            "init_image": self.init_box.path,
+            "strength": round(self.strength.value(), 2),
+            "status": "",
+        }
+
+    def apply_job(self, job):
+        model = job.get("model", "")
+        i = self.model_combo.findData(model)
+        if i < 0:
+            for j in range(self.model_combo.count()):
+                if os.path.basename(self.model_combo.itemData(j) or "") == os.path.basename(model):
+                    i = j
+                    break
+        if i >= 0:
+            self.model_combo.setCurrentIndex(i)
+        self._applying_model = True
+        self.set_kind(job.get("kind", "general"))
+        self.ja.setPlainText(job.get("japanese", ""))
+        self.prompt.setPlainText(job.get("prompt", ""))
+        self.neg.setPlainText(job.get("negative", ""))
+        for k, b in enumerate(self.style_buttons):
+            b.setChecked(STYLES[k][0] == job.get("style"))
+        self.quality_tags.setChecked(bool(job.get("quality_tags", True)))
+        if job.get("lora"):
+            self.refresh_loras(keep=job["lora"])
+            self.lora_weight.setValue(float(job.get("lora_weight", 0.8)))
+            self.lora_trigger.setText(job.get("lora_trigger", ""))
+        else:
+            self.lora.setCurrentIndex(0)
+        init = job.get("init_image", "")
+        self.init_box.set_path(init if init and os.path.isfile(init) else "")
+        self.strength.setValue(float(job.get("strength", 0.6)))
+        if self.size.findText(job.get("size", "")) < 0 and job.get("size"):
+            self.size.addItem(job["size"])
+        self.size.setCurrentText(job.get("size", self.size.currentText()))
+        self.steps.setValue(int(job.get("steps", self.steps.value())))
+        self.cfg.setValue(float(job.get("cfg", self.cfg.value())))
+        self.seed_random.setChecked(bool(job.get("seed_random", True)))
+        self.seed.setValue(int(job.get("seed", 42)))
+        self.endless.setChecked(False)
+        self.count.setValue(int(job.get("count", 1)))
+        self.vary.setChecked(bool(job.get("vary")))
+        self.vary_style.setChecked(bool(job.get("vary_style")))
+        self._applying_model = False
+
+    def job_problem(self, job):
+        if not job.get("prompt"):
+            return "プロンプトが空です"
+        if not os.path.isfile(job.get("model", "")):
+            return f"モデルが見つかりません（{os.path.basename(job.get('model', ''))}）"
+        if job.get("lora") and not os.path.isfile(os.path.join(self.lora_dir.text(), job["lora"] + ".safetensors")):
+            return f"LoRAが見つかりません（{job['lora']}）"
+        return ""
+
+    def queue_add(self):
+        if self.endless.isChecked():
+            QMessageBox.information(self, "予約", "「止めるまで続ける」は予約に入れられません。枚数を決めてから追加してください。")
+            return
+        if not self.prompt.toPlainText().strip():
+            if self.ja.toPlainText().strip():
+                QMessageBox.information(self, "予約", "先に「🔁 英語に変換」を押して、プロンプトを作ってから追加してください。")
+            else:
+                QMessageBox.information(self, "予約", "プロンプトを入れてから追加してください。")
+            return
+        job = self.snapshot_job()
+        problem = self.job_problem(job)
+        if problem:
+            QMessageBox.warning(self, "予約", problem)
+            return
+        self.queue.append(job)
+        self.queue_save()
+        self.queue_refresh()
+        self.status.setText(f"予約に追加しました（{len(self.queue)}件目）")
+
+    def queue_summary(self, n, job):
+        mark = {"done": "✅", "run": "▶", "fail": "⚠", "skip": "⏭", "stop": "⏸"}.get(job.get("status"), "⏳")
+        text = job.get("japanese") or job.get("prompt", "")
+        text = text[:60] + ("…" if len(text) > 60 else "")
+        model = os.path.splitext(os.path.basename(job.get("model", "")))[0]
+        extra = []
+        if job.get("style"):
+            extra.append(job["style"])
+        if job.get("lora"):
+            extra.append(f"LoRA {job['lora']}")
+        if job.get("vary"):
+            extra.append("おまかせ")
+        if job.get("init_image"):
+            extra.append("元画像あり")
+        note = f"\n　　{job['note']}" if job.get("note") else ""
+        return (f"{mark} {n}. {text}\n　　{model}・{job.get('count', 1)}枚・{job.get('size')}・"
+                f"{job.get('steps')}ステップ" + (f"・{'・'.join(extra)}" if extra else "") + note)
+
+    def queue_refresh(self):
+        cur = self.queue_list.currentRow()
+        self.queue_list.clear()
+        for n, job in enumerate(self.queue, 1):
+            self.queue_list.addItem(self.queue_summary(n, job))
+        if 0 <= cur < self.queue_list.count():
+            self.queue_list.setCurrentRow(cur)
+        waiting = [j for j in self.queue if j.get("status") not in ("done", "skip")]
+        total = sum(int(j.get("count", 1)) for j in waiting)
+        label = f"▶ 予約を実行（{len(waiting)}件・{total}枚）" if waiting else "▶ 予約を実行"
+        self.queue_run_btn2.setText(label)
+        if not self.queue_running:
+            self.queue_run_btn.setText("▶ 予約を順番に実行" + (f"（{len(waiting)}件・{total}枚）" if waiting else ""))
+        if hasattr(self, "tabs"):
+            self.tabs.setTabText(self.tabs.indexOf(self.queue_list.parentWidget()),
+                                 f"予約（{len(waiting)}）" if waiting else "予約")
+
+    def queue_save(self):
+        self.settings.setValue("queue", json.dumps(self.queue, ensure_ascii=False))
+
+    def queue_load_saved(self):
+        try:
+            self.queue = json.loads(self.settings.value("queue", "[]"))
+        except ValueError:
+            self.queue = []
+        for j in self.queue:
+            if j.get("status") == "run":
+                j["status"] = "stop"
+        self.queue_refresh()
+
+    def queue_move(self, d):
+        r = self.queue_list.currentRow()
+        n = r + d
+        if self.queue_running or r < 0 or not 0 <= n < len(self.queue):
+            return
+        self.queue[r], self.queue[n] = self.queue[n], self.queue[r]
+        self.queue_save()
+        self.queue_refresh()
+        self.queue_list.setCurrentRow(n)
+
+    def queue_load(self, r):
+        if 0 <= r < len(self.queue) and not self.queue_running:
+            self.apply_job(self.queue[r])
+            self.tabs.setCurrentIndex(0)
+            self.status.setText(f"予約 {r + 1} の設定を入力欄に戻しました")
+
+    def queue_delete(self):
+        if self.queue_running:
+            return
+        rows = sorted({self.queue_list.row(it) for it in self.queue_list.selectedItems()}, reverse=True)
+        for r in rows:
+            self.queue.pop(r)
+        self.queue_save()
+        self.queue_refresh()
+
+    def queue_clear_done(self):
+        if self.queue_running:
+            return
+        self.queue = [j for j in self.queue if j.get("status") not in ("done", "skip")]
+        self.queue_save()
+        self.queue_refresh()
+
+    def queue_clear_all(self):
+        if self.queue_running or not self.queue:
+            return
+        if QMessageBox.question(self, "予約", f"予約 {len(self.queue)}件を全部消しますか？") != QMessageBox.Yes:
+            return
+        self.queue = []
+        self.queue_save()
+        self.queue_refresh()
+
+    def queue_run(self):
+        if self.queue_running or (self.proc and self.proc.state() != QProcess.NotRunning):
+            return
+        waiting = [j for j in self.queue if j.get("status") not in ("done", "skip")]
+        if not waiting:
+            QMessageBox.information(self, "予約", "予約がありません。「生成」タブで「＋ 予約に追加」を押して入れてください。")
+            return
+        if not os.path.isfile(self.sd_cli.text()):
+            QMessageBox.warning(self, "確認", f"sd-cli が見つかりません:\n{self.sd_cli.text()}\n「設定」タブで指定してください。")
+            return
+        for j in waiting:
+            j["status"], j["note"] = "", ""
+        self.queue_backup = self.snapshot_job()
+        self.queue_running = True
+        self.queue_started = datetime.now()
+        self.queue_made = 0
+        self.queue_run_btn.setEnabled(False)
+        self.queue_run_btn2.setEnabled(False)
+        self.queue_add_btn.setEnabled(False)
+        self.log.appendPlainText(f"\n########## 予約を実行します（{len(waiting)}件）##########")
+        self.queue_next()
+
+    def queue_next(self):
+        if not self.queue_running:
+            return
+        idx = next((k for k, j in enumerate(self.queue) if j.get("status") in ("", None, "stop", "fail")
+                    and not j.get("_tried")), None)
+        if idx is None:
+            self.queue_finish()
+            return
+        job = self.queue[idx]
+        job["_tried"] = True
+        problem = self.job_problem(job)
+        if problem:
+            job["status"], job["note"] = "skip", f"飛ばしました：{problem}"
+            self.log.appendPlainText(f"[予約 {idx + 1}] {problem} → 飛ばします")
+            self.queue_save()
+            self.queue_refresh()
+            QTimer.singleShot(500, self.queue_next)
+            return
+        self.queue_idx = idx
+        job["status"] = "run"
+        self.queue_save()
+        self.queue_refresh()
+        self.apply_job(job)
+        waiting = sum(1 for j in self.queue if not j.get("_tried"))
+        self.queue_status.setText(f"予約 {idx + 1} を実行中（このあと {waiting}件）")
+        self.log.appendPlainText(f"\n########## 予約 {idx + 1}/{len(self.queue)} ##########")
+        self.start_batch()
+
+    def queue_job_finished(self, msg):
+        job = self.queue[self.queue_idx]
+        self.queue_made += getattr(self, "done_count", 0)
+        if self.user_stopped:
+            job["status"], job["note"] = "stop", f"止めました（{self.done_count}枚）"
+            self.queue_finish(stopped=True)
+            return
+        if self.done_count == 0:
+            job["status"], job["note"] = "fail", msg
+        else:
+            job["status"] = "done"
+            job["note"] = f"{self.done_count}枚" + (f"（失敗 {self.failed_count}枚）" if self.failed_count else "")
+        self.queue_save()
+        self.queue_refresh()
+        QTimer.singleShot(5000, self.queue_next)
+
+    def queue_finish(self, stopped=False):
+        self.queue_running = False
+        for j in self.queue:
+            j.pop("_tried", None)
+        self.queue_save()
+        self.queue_run_btn.setEnabled(True)
+        self.queue_run_btn2.setEnabled(True)
+        self.queue_add_btn.setEnabled(True)
+        if getattr(self, "queue_backup", None):
+            self.apply_job(self.queue_backup)
+        self.queue_refresh()
+        total_sec = (datetime.now() - self.queue_started).total_seconds()
+        if stopped:
+            self.queue_status.setText("予約の実行を止めました")
+            return
+        done = sum(1 for j in self.queue if j.get("status") == "done")
+        msg = f"予約をすべて終えました（{done}件・{self.queue_made}枚、{fmt_time(total_sec)}）"
+        self.queue_status.setText(msg)
+        self.status.setText(msg)
+        self.log.appendPlainText(f"########## {msg} ##########")
+        self.notify(APP_NAME, msg)
+        self.schedule_after_action()
+
     def build_settings_tab(self):
         w = QWidget()
         form = QFormLayout(w)
@@ -701,6 +1692,7 @@ class MainWindow(QMainWindow):
         self.models_dir = PathRow(DEFAULT_MODELS_DIR, pick_dir=True)
         self.models_dir.edit.editingFinished.connect(lambda: self.refresh_models())
         self.outdir = PathRow(DEFAULT_OUT, pick_dir=True)
+        self.outdir.edit.editingFinished.connect(lambda: self.load_history())
         self.lms_url = QLineEdit(DEFAULT_LMS_URL)
         mrow = QHBoxLayout()
         self.lms_model = QComboBox()
@@ -720,6 +1712,11 @@ class MainWindow(QMainWindow):
         form.addRow("LoRAフォルダ", self.lora_dir)
         self.notify_done = QCheckBox("生成が終わったら、デスクトップ通知と音で知らせる")
         form.addRow("", self.notify_done)
+        self.date_folders = QCheckBox("保存先の中に日付ごとのフォルダ（例: 2026-12-04）を作って保存する")
+        form.addRow("", self.date_folders)
+        setup_btn = QPushButton("🧰 はじめての準備を開く（sd-cli・モデルの用意）")
+        setup_btn.clicked.connect(self.open_setup)
+        form.addRow("", setup_btn)
         form.addRow(QLabel(""))
         form.addRow(QLabel("<b>日本語→英語の変換（LM Studio）</b>"))
         form.addRow("サーバーURL", self.lms_url)
@@ -1211,6 +2208,7 @@ class MainWindow(QMainWindow):
         self.lms_model.setCurrentText(s.value("lms_model", ""))
         self.auto_unload.setChecked(s.value("auto_unload", "true") == "true")
         self.notify_done.setChecked(s.value("notify_done", "true") == "true")
+        self.date_folders.setChecked(s.value("date_folders", "true") == "true")
         self.endless.setChecked(s.value("endless", "false") == "true")
         self.vary.setChecked(s.value("vary", "false") == "true")
         self.vary_style.setChecked(s.value("vary_style", "false") == "true")
@@ -1221,6 +2219,8 @@ class MainWindow(QMainWindow):
         self.refresh_loras(keep=s.value("lora", ""))
         self.refresh_templates()
         self.migrate_old_presets()
+        QTimer.singleShot(0, self.queue_load_saved)
+        QTimer.singleShot(400, self.maybe_open_setup)
         self.refresh_models(keep=s.value("model_file", ""))
 
     def save_settings(self):
@@ -1241,6 +2241,7 @@ class MainWindow(QMainWindow):
         s.setValue("lms_model", self.lms_model.currentText())
         s.setValue("auto_unload", "true" if self.auto_unload.isChecked() else "false")
         s.setValue("notify_done", "true" if self.notify_done.isChecked() else "false")
+        s.setValue("date_folders", "true" if self.date_folders.isChecked() else "false")
         s.setValue("endless", "true" if self.endless.isChecked() else "false")
         s.setValue("vary", "true" if self.vary.isChecked() else "false")
         s.setValue("vary_style", "true" if self.vary_style.isChecked() else "false")
@@ -1289,6 +2290,10 @@ class MainWindow(QMainWindow):
         self.user_stopped = False
         self.base_seed = random.randint(0, 2_147_483_647) if self.seed_random.isChecked() else self.seed.value()
         self.batch_started = datetime.now()
+        self.batch_id = self.batch_started.strftime("%Y%m%d_%H%M%S")
+        # 日付フォルダ：一晩の分が同じフォルダに入るよう、始めた日の日付を使う
+        self.batch_dir = (os.path.join(self.outdir.text(), self.batch_started.strftime("%Y-%m-%d"))
+                          if self.date_folders.isChecked() else self.outdir.text())
         self.img_times = []
         self.pick_variation()
         self.tick.start()
@@ -1322,7 +2327,9 @@ class MainWindow(QMainWindow):
         seed = (self.base_seed + self.slot) % 2_147_483_647
         w, h = self.size.currentText().split("x")
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.current_out = os.path.join(self.outdir.text(), f"{stamp}_s{seed}.png")
+        save_dir = self.batch_dir
+        os.makedirs(save_dir, exist_ok=True)
+        self.current_out = os.path.join(save_dir, f"{stamp}_s{seed}.png")
         full = self.full_prompt(extra_words=self.slot_words, style_idx=self.slot_style)
         neg = self.full_negative()
         st = self.current_style() if self.slot_style is None else self.slot_style
@@ -1343,6 +2350,7 @@ class MainWindow(QMainWindow):
             "variation": self.slot_word_labels,
             "model": os.path.basename(self.model_path()),
             "created": datetime.now().isoformat(timespec="seconds"),
+            "batch_id": self.batch_id,
         }
         init_src = self.init_box.path
         prepared = None
@@ -1563,7 +2571,9 @@ class MainWindow(QMainWindow):
             if not self.is_endless and self.slot >= self.batch_total:
                 self.progress.setValue(1000)
                 self.progress.setFormat("完了")
-            if not self.user_stopped:
+            if self.queue_running:
+                self.queue_job_finished(msg)
+            elif not self.user_stopped:
                 self.notify(APP_NAME, f"{msg}（{fmt_time(total_sec)}）")
                 self.schedule_after_action()
 
@@ -1716,28 +2726,70 @@ class MainWindow(QMainWindow):
             if not pix.isNull():
                 self.preview.setPixmap(pix.scaled(self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
-    def add_history(self, path, top=False):
-        icon = QIcon(QPixmap(path).scaled(140, 140, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        item = QListWidgetItem(icon, "★" if self.is_fav(path) else "")
+    HIST_PAGE = 300
+
+    def add_history(self, path, top=False, refresh=True):
+        item = QListWidgetItem(QIcon(make_thumb(path)), "★" if self.is_fav(path) else "")
         item.setData(Qt.UserRole, path)
-        m = self.read_meta(path)
-        item.setToolTip(m.get("japanese") or m.get("prompt", "") if m else os.path.basename(path))
+        m = self.read_meta(path) or {}
+        item.setData(Qt.UserRole + 1, m)
+        item.setData(Qt.UserRole + 2, image_day(path, m))
+        item.setToolTip(m.get("japanese") or m.get("prompt", "") or os.path.basename(path))
         if top:
             self.history.insertItem(0, item)
         else:
             self.history.addItem(item)
-        if self.fav_only.isChecked() and not self.is_fav(path):
-            item.setHidden(True)
-        self.update_hist_count()
+        if refresh:
+            self.add_model_filter(m.get("model", ""))
+            item.setHidden(not self.item_matches(item))
+            self.update_hist_count()
 
     def load_history(self):
-        d = self.outdir.text()
-        if not os.path.isdir(d):
-            return
+        self.history.clear()
         self.favs = self.load_favs()
-        files = sorted((f for f in os.listdir(d) if f.lower().endswith(".png")), reverse=True)[:200]
-        for f in files:
-            self.add_history(os.path.join(d, f))
+        self.hist_all = scan_images(self.outdir.text())
+        self.hist_loaded = 0
+        self.load_more_history()
+
+    def load_more_history(self):
+        files = self.hist_all[self.hist_loaded:self.hist_loaded + self.HIST_PAGE]
+        for pth in files:
+            self.add_history(pth, refresh=False)
+        self.hist_loaded += len(files)
+        self.more_btn.setVisible(self.hist_loaded < len(self.hist_all))
+        self.more_btn.setText(f"さらに読み込む（残り {len(self.hist_all) - self.hist_loaded}枚）")
+        models = {self.history.item(i).data(Qt.UserRole + 1).get("model", "") for i in range(self.history.count())}
+        for mname in sorted(x for x in models if x):
+            self.add_model_filter(mname)
+        self.apply_history_filter()
+
+    def add_model_filter(self, model):
+        if not model:
+            return
+        label = os.path.splitext(model)[0]
+        if self.hist_model.findData(model) < 0:
+            self.hist_model.addItem(label, model)
+
+    def item_matches(self, it):
+        path = it.data(Qt.UserRole)
+        m = it.data(Qt.UserRole + 1) or {}
+        if self.fav_only.isChecked() and not self.is_fav(path):
+            return False
+        model = self.hist_model.currentData()
+        if model and m.get("model") != model:
+            return False
+        days = self.hist_date.currentData()
+        if days is not None:
+            since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+            if (it.data(Qt.UserRole + 2) or "") < since:
+                return False
+        q = self.hist_search.text().strip().lower()
+        if q:
+            text = " ".join(str(m.get(k, "")) for k in ("japanese", "prompt", "full_prompt", "model", "lora"))
+            text += " " + os.path.basename(path)
+            if not all(w in text.lower() for w in q.split()):
+                return False
+        return True
 
     # ---------- お気に入り ----------
     def favs_file(self):
@@ -1781,18 +2833,21 @@ class MainWindow(QMainWindow):
         self.apply_history_filter()
 
     def apply_history_filter(self, *_):
-        only = self.fav_only.isChecked()
+        if not hasattr(self, "hist_date"):
+            return
         for i in range(self.history.count()):
             it = self.history.item(i)
-            it.setHidden(only and not self.is_fav(it.data(Qt.UserRole)))
+            it.setHidden(not self.item_matches(it))
         self.update_hist_count()
 
     def update_hist_count(self):
         if not hasattr(self, "hist_count"):
             return
         n = self.history.count()
+        shown = sum(1 for i in range(n) if not self.history.item(i).isHidden())
         favs = sum(1 for i in range(n) if self.is_fav(self.history.item(i).data(Qt.UserRole)))
-        self.hist_count.setText(f"{n}枚（★{favs}）　右クリックでメニュー")
+        head = f"{shown}/{n}枚表示" if shown != n else f"{n}枚"
+        self.hist_count.setText(f"{head}（★{favs}）　右クリックでメニュー")
 
     # ---------- 削除・比較 ----------
     def selected_paths(self):
@@ -1877,6 +2932,8 @@ class MainWindow(QMainWindow):
         a_init = menu.addAction("🖼 この画像を元にする")
         a_cmp = menu.addAction("⇔ 選んだ2枚を比べる")
         a_cmp.setEnabled(len(sel) == 2)
+        a_review = menu.addAction("🌅 ここから見返す")
+        a_copy = menu.addAction("★の画像をまとめてフォルダにコピー…")
         menu.addSeparator()
         a_del = menu.addAction(f"🗑 削除（{len(sel)}枚）" if len(sel) > 1 else "🗑 削除")
         act = menu.exec(self.history.viewport().mapToGlobal(pos))
@@ -1892,8 +2949,63 @@ class MainWindow(QMainWindow):
             self.init_box.set_path(path)
         elif act == a_cmp:
             self.compare_selected()
+        elif act == a_review:
+            dlg = ReviewDialog(self, None)
+            if path in dlg.paths:
+                dlg.idx = dlg.paths.index(path)
+                dlg.show_current()
+            dlg.show()
+        elif act == a_copy:
+            self.copy_favorites()
         elif act == a_del:
             self.delete_images(sel or [path])
+
+    # ---------- 見返し ----------
+    def collect_images(self, period):
+        paths = scan_images(self.outdir.text())[:3000]
+        if period is None:
+            return paths
+        if period == "fav":
+            return [p for p in paths if self.is_fav(p)]
+        metas = {p: (self.read_meta(p) or {}) for p in paths}
+        if period == "batch":
+            last = next((metas[p].get("batch_id") for p in paths if metas[p].get("batch_id")), None)
+            if last:
+                return [p for p in paths if metas[p].get("batch_id") == last]
+            period = 0  # 古い画像しかないときは「今日」
+        since = (datetime.now() - timedelta(days=period)).strftime("%Y-%m-%d")
+        return [p for p in paths if image_day(p, metas[p]) >= since]
+
+    def open_review(self, period="batch"):
+        dlg = ReviewDialog(self, period)
+        dlg.show()
+        dlg.setFocus()
+
+    def copy_favorites(self, paths=None):
+        if paths is None:
+            paths = [p for p in scan_images(self.outdir.text()) if self.is_fav(p)]
+        if not paths:
+            QMessageBox.information(self, "★をコピー", "★を付けた画像がありません。")
+            return
+        dest = QFileDialog.getExistingDirectory(self, f"★の画像 {len(paths)}枚のコピー先を選ぶ",
+                                                os.path.join(HOME, "Pictures"))
+        if not dest:
+            return
+        copied = skipped = 0
+        for pth in paths:
+            target = os.path.join(dest, os.path.basename(pth))
+            if os.path.exists(target):
+                skipped += 1
+                continue
+            try:
+                shutil.copy2(pth, target)
+                copied += 1
+            except OSError as e:
+                self.log.appendPlainText(f"コピーできませんでした: {pth} ({e})")
+        msg = f"{copied}枚をコピーしました"
+        if skipped:
+            msg += f"（同じ名前があった {skipped}枚は飛ばしました）"
+        QMessageBox.information(self, "★をコピー", f"{msg}\n{dest}")
 
     def open_folder(self):
         d = self.outdir.text()
