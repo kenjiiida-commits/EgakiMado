@@ -10,6 +10,7 @@ Copyright (c) 2026 飯田顕治 (Kenji Iida)  MIT License
 必要: PySide6
 """
 import json
+import math
 import os
 import random
 import re
@@ -31,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "えがき窓"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 HOME = os.path.expanduser("~")
 DEFAULT_SD_CLI = os.path.join(HOME, "stable-diffusion.cpp/build/bin/sd-cli")
 DEFAULT_MODELS_DIR = os.path.join(HOME, "sd-models")
@@ -155,6 +156,20 @@ def old_map_keys():
     return ("turbo", "anime", "photo")
 
 # 画風ボタン： (表示名, プロンプトに足す英語)
+# 名画家風ボタン：(表示名, プロンプトの先頭に足す英語)
+PAINTERS = [
+    ("ボス", "in the style of Hieronymus Bosch, surreal medieval panel painting, swarms of strange tiny creatures, intricate detail"),
+    ("ブリューゲル", "in the style of Pieter Bruegel the Elder, flemish renaissance painting, panoramic view, crowds of tiny villagers, earthy colors"),
+    ("ルソー", "in the style of Henri Rousseau, naive art, lush dense jungle, flat stylized leaves, dreamlike"),
+    ("マグリット", "in the style of Rene Magritte, surrealism, smooth flat oil painting, clear blue sky with white clouds, crisp edges"),
+    ("北斎", "in the style of Katsushika Hokusai, ukiyo-e woodblock print, bold outlines, prussian blue"),
+    ("若冲", "in the style of Ito Jakuchu, edo period japanese painting, extremely detailed birds and flowers, vivid colors"),
+    ("モネ", "in the style of Claude Monet, impressionism, soft broken brushstrokes, shimmering light"),
+    ("ゴッホ", "in the style of Vincent van Gogh, thick swirling impasto brushstrokes, vivid yellow and blue"),
+    ("フェルメール", "in the style of Johannes Vermeer, dutch golden age painting, soft window light, calm interior"),
+    ("ミュシャ", "in the style of Alphonse Mucha, art nouveau, decorative floral frame, flowing lines, pastel colors"),
+]
+
 STYLES = [
     ("水彩", "watercolor painting, soft colors, paper texture"),
     ("アニメ", "anime style, cel shading, vibrant colors, clean lineart"),
@@ -436,7 +451,43 @@ RECOMMENDED_MODELS = [
      HF + "cagliostrolab/animagine-xl-4.0/resolve/main/animagine-xl-4.0-opt.safetensors", 6.94),
     ("📷 写真（時間はかかるがきれい）", "RealVisXL V5.0", "RealVisXL_V5.0_fp16.safetensors",
      HF + "SG161222/RealVisXL_V5.0/resolve/main/RealVisXL_V5.0_fp16.safetensors", 6.94),
+    ("🔍 2倍にする機能用（拡大専用のAI）", "Real-ESRGAN x4", "upscale/RealESRGAN_x4plus.pth",
+     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth", 0.07),
 ]
+UPSCALE_MODEL_REL = os.path.join("upscale", "RealESRGAN_x4plus.pth")
+UPSCALE_STRENGTH = 0.35   # AI描き込みで2倍にするときの「変化の強さ」
+
+
+_CAPS_CACHE = {}
+
+
+def sd_cli_caps(cli):
+    """sd-cli の説明（-h）を読んで、使える機能を調べる"""
+    try:
+        key = (cli, os.path.getmtime(cli))
+    except OSError:
+        return {"upscale_model": False, "upscale_mode": False, "vae_tiling": False, "help": ""}
+    if key in _CAPS_CACHE:
+        return _CAPS_CACHE[key]
+    out = ""
+    try:
+        r = subprocess.run([cli, "-h"], capture_output=True, text=True, timeout=20)
+        out = (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # 「-M, --mode」の選択肢に upscale があるときだけ、できあがった画像を拡大できる
+    mode_txt = ""
+    m = re.search(r"(?:^|\s)(?:-M\b|--mode\b)", out)
+    if m:
+        mode_txt = re.sub(r"--upscale-[a-z-]+", "", out[m.start():m.start() + 300])
+    caps = {
+        "upscale_model": "--upscale-model" in out,
+        "upscale_mode": bool(re.search(r"\bupscale\b", mode_txt)),
+        "vae_tiling": "--vae-tiling" in out,
+        "help": out,
+    }
+    _CAPS_CACHE[key] = caps
+    return caps
 
 
 def missing_packages(pkgs):
@@ -709,6 +760,7 @@ class SetupDialog(QDialog):
         self.dl_dest = dest
         self.dl_label = label
         self.dl_started = datetime.now()
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
         self.dl_file = open(dest + ".part", "wb")
         self.say(f">>> ダウンロード開始: {label}")
         req = QNetworkRequest(QUrl(url))
@@ -848,7 +900,11 @@ class ReviewDialog(QDialog):
         top.addStretch(1)
         top.addWidget(self.counter)
         top.addStretch(1)
+        tsumugi_btn = QPushButton("★をつむぎ窓へ")
+        tsumugi_btn.setToolTip("この一覧の中で★を付けた画像を、つむぎ窓でスライドショー動画にします")
+        tsumugi_btn.clicked.connect(lambda: self.main.send_to_tsumugi([p for p in self.paths if self.main.is_fav(p)]))
         top.addWidget(copy_btn)
+        top.addWidget(tsumugi_btn)
         lay.addLayout(top)
 
         self.img = QLabel("")
@@ -878,7 +934,11 @@ class ReviewDialog(QDialog):
         self.interval.setRange(1, 30)
         self.interval.setValue(3)
         self.interval.setSuffix(" 秒ごと")
-        for wdg in (prev_b, next_b, self.fav_b, del_b, self.play_b, self.interval):
+        wall_b = QPushButton("🖥 壁紙")
+        wall_b.clicked.connect(lambda: self.main.set_wallpaper(self.paths[self.idx]) if self.paths else None)
+        kazari_b = QPushButton("🎨 かざり窓へ")
+        kazari_b.clicked.connect(lambda: self.main.send_to_kazari(self.paths[self.idx]) if self.paths else None)
+        for wdg in (prev_b, next_b, self.fav_b, del_b, self.play_b, self.interval, wall_b, kazari_b):
             wdg.setFocusPolicy(Qt.NoFocus)
             bot.addWidget(wdg)
         lay.addLayout(bot)
@@ -1038,6 +1098,22 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.fav_btn)
         row2.addWidget(self.del_btn)
         row2.addWidget(open_btn)
+        row3 = QHBoxLayout()
+        self.up_btn = QPushButton("🔍 2倍にする")
+        self.up_btn.setToolTip("表示中の画像を、くっきりしたまま2倍の大きさにします")
+        self.up_btn.clicked.connect(lambda: self.upscale_image(self.shown) if self.shown else None)
+        self.wall_btn = QPushButton("🖥 壁紙にする")
+        self.wall_btn.clicked.connect(lambda: self.set_wallpaper(self.shown) if self.shown else None)
+        self.kazari_btn = QPushButton("🎨 かざり窓へ")
+        self.kazari_btn.setToolTip("表示中の画像を、かざり窓でサムネイルの背景にします")
+        self.kazari_btn.clicked.connect(lambda: self.send_to_kazari(self.shown) if self.shown else None)
+        self.tsumugi_btn = QPushButton("🎞 つむぎ窓へ")
+        self.tsumugi_btn.setToolTip("履歴で選んだ画像（2枚以上）か、★を付けた画像を、\nつむぎ窓に送ってスライドショー動画にします")
+        self.tsumugi_btn.clicked.connect(lambda: self.send_to_tsumugi())
+        for b in (self.up_btn, self.wall_btn, self.kazari_btn):
+            b.setEnabled(False)
+            row3.addWidget(b)
+        row3.addWidget(self.tsumugi_btn)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2000)
@@ -1046,6 +1122,7 @@ class MainWindow(QMainWindow):
         cl.addWidget(self.info)
         cl.addLayout(row)
         cl.addLayout(row2)
+        cl.addLayout(row3)
         cl.addWidget(QLabel("ログ"))
         cl.addWidget(self.log)
 
@@ -1151,6 +1228,21 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda checked, idx=i: self.on_style(idx, checked))
             grid.addWidget(b, i // 4, i % 4)
             self.style_buttons.append(b)
+
+        # 名画家風ボタン（もう一度押すと解除）
+        painter_box = QWidget()
+        pgrid = QGridLayout(painter_box)
+        pgrid.setContentsMargins(0, 0, 0, 0)
+        pgrid.setSpacing(4)
+        self.painter_buttons = []
+        for i, (name, en) in enumerate(PAINTERS):
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.setToolTip(en)
+            b.clicked.connect(lambda checked, idx=i: self.on_painter(idx, checked))
+            pgrid.addWidget(b, i // 5, i % 5)
+            self.painter_buttons.append(b)
+        self.painter_box = painter_box
 
         self.size = QComboBox()
         self.size.addItems(SIZES)
@@ -1270,6 +1362,7 @@ class MainWindow(QMainWindow):
         form.addRow("テンプレート", tpl_box)
         form.addRow("ネガティブ", self.neg)
         form.addRow("画風", style_box)
+        form.addRow("画家風", self.painter_box)
         form.addRow("", self.quality_tags)
 
         lora_box = QWidget()
@@ -1421,6 +1514,7 @@ class MainWindow(QMainWindow):
             "prompt": self.prompt.toPlainText().strip(),
             "negative": self.neg.toPlainText().strip(),
             "style": STYLES[st][0] if st >= 0 else "",
+            "painter": PAINTERS[self.current_painter()][0] if self.current_painter() >= 0 else "",
             "quality_tags": self.quality_tags.isChecked(),
             "lora": self.lora.currentData() or "",
             "lora_weight": round(self.lora_weight.value(), 2),
@@ -1455,6 +1549,7 @@ class MainWindow(QMainWindow):
         self.neg.setPlainText(job.get("negative", ""))
         for k, b in enumerate(self.style_buttons):
             b.setChecked(STYLES[k][0] == job.get("style"))
+        self.set_painter_by_name(job.get("painter", ""))
         self.quality_tags.setChecked(bool(job.get("quality_tags", True)))
         if job.get("lora"):
             self.refresh_loras(keep=job["lora"])
@@ -1515,6 +1610,8 @@ class MainWindow(QMainWindow):
         extra = []
         if job.get("style"):
             extra.append(job["style"])
+        if job.get("painter"):
+            extra.append(job["painter"] + "風")
         if job.get("lora"):
             extra.append(f"LoRA {job['lora']}")
         if job.get("vary"):
@@ -1714,6 +1811,21 @@ class MainWindow(QMainWindow):
         form.addRow("", self.notify_done)
         self.date_folders = QCheckBox("保存先の中に日付ごとのフォルダ（例: 2026-12-04）を作って保存する")
         form.addRow("", self.date_folders)
+        self.up_method = QComboBox()
+        self.up_method.addItem("おまかせ（使えれば拡大専用のAI）", "auto")
+        self.up_method.addItem("拡大専用のAI（ESRGAN・速い・形を変えない）", "esrgan")
+        self.up_method.addItem("AIで描き込みながら拡大（遅い・細部が増える）", "ai")
+        form.addRow("2倍にする方法", self.up_method)
+        self.up_model = PathRow("")
+        self.up_model.edit.setPlaceholderText("空欄なら モデルフォルダ/upscale/RealESRGAN_x4plus.pth")
+        form.addRow("拡大専用のAI", self.up_model)
+        self.up_caps = QLabel("")
+        self.up_caps.setWordWrap(True)
+        self.up_caps.setStyleSheet("color:#888;")
+        up_check = QPushButton("sd-cli が対応しているか調べる")
+        up_check.clicked.connect(self.show_upscale_caps)
+        form.addRow("", up_check)
+        form.addRow("", self.up_caps)
         setup_btn = QPushButton("🧰 はじめての準備を開く（sd-cli・モデルの用意）")
         setup_btn.clicked.connect(self.open_setup)
         form.addRow("", setup_btn)
@@ -1751,6 +1863,23 @@ class MainWindow(QMainWindow):
             if b.isChecked():
                 return i
         return -1
+
+    def on_painter(self, idx, checked):
+        for i, b in enumerate(self.painter_buttons):
+            if i != idx:
+                b.setChecked(False)
+        if checked:
+            self.status.setText(f"画家風：{PAINTERS[idx][0]}（プロンプトの先頭に足します）")
+
+    def current_painter(self):
+        for i, b in enumerate(self.painter_buttons):
+            if b.isChecked():
+                return i
+        return -1
+
+    def set_painter_by_name(self, name):
+        for i, b in enumerate(self.painter_buttons):
+            b.setChecked(bool(name) and PAINTERS[i][0] == name)
 
     # ================= モデル =================
     def model_settings_all(self):
@@ -1951,8 +2080,12 @@ class MainWindow(QMainWindow):
         kd = KINDS[self.kind]
         return bool(kd["quality"] or kd["negative"]) and self.quality_tags.isChecked()
 
-    def full_prompt(self, extra_words=None, style_idx=None):
+    def full_prompt(self, extra_words=None, style_idx=None, painter_idx=None):
         p = self.prompt.toPlainText().strip()
+        pi = self.current_painter() if painter_idx is None else painter_idx
+        if pi >= 0:
+            # 画家の名前は先頭のほうが効きやすい
+            p = f"{PAINTERS[pi][1]}, {p}"
         i = self.current_style() if style_idx is None else style_idx
         if i >= 0:
             p = f"{p}, {STYLES[i][1]}"
@@ -2024,6 +2157,7 @@ class MainWindow(QMainWindow):
             "prompt": self.prompt.toPlainText().strip(),
             "negative": self.neg.toPlainText().strip(),
             "style": STYLES[st][0] if st >= 0 else "",
+            "painter": PAINTERS[self.current_painter()][0] if self.current_painter() >= 0 else "",
         }
         self.settings.setValue("templates", json.dumps(t, ensure_ascii=False))
         self.refresh_templates(select=name)
@@ -2039,6 +2173,7 @@ class MainWindow(QMainWindow):
         self.neg.setPlainText(t.get("negative", ""))
         for i, b in enumerate(self.style_buttons):
             b.setChecked(STYLES[i][0] == t.get("style"))
+        self.set_painter_by_name(t.get("painter", ""))
         self.status.setText(f"テンプレート「{name}」を読み込みました")
 
     def delete_template(self):
@@ -2197,6 +2332,9 @@ class MainWindow(QMainWindow):
         st = int(s.value("style", -1))
         if 0 <= st < len(self.style_buttons):
             self.style_buttons[st].setChecked(True)
+        pt = int(s.value("painter", -1))
+        if 0 <= pt < len(self.painter_buttons):
+            self.painter_buttons[pt].setChecked(True)
         self.seed.setValue(int(s.value("seed", 42)))
         self.seed_random.setChecked(s.value("seed_random", "true") == "true")
         self.count.setValue(int(s.value("count", 1)))
@@ -2209,6 +2347,8 @@ class MainWindow(QMainWindow):
         self.auto_unload.setChecked(s.value("auto_unload", "true") == "true")
         self.notify_done.setChecked(s.value("notify_done", "true") == "true")
         self.date_folders.setChecked(s.value("date_folders", "true") == "true")
+        self.up_method.setCurrentIndex(max(self.up_method.findData(s.value("up_method", "auto")), 0))
+        self.up_model.edit.setText(s.value("up_model", ""))
         self.endless.setChecked(s.value("endless", "false") == "true")
         self.vary.setChecked(s.value("vary", "false") == "true")
         self.vary_style.setChecked(s.value("vary_style", "false") == "true")
@@ -2229,6 +2369,7 @@ class MainWindow(QMainWindow):
         s.setValue("prompt", self.prompt.toPlainText())
         s.setValue("neg", self.neg.toPlainText())
         s.setValue("style", self.current_style())
+        s.setValue("painter", self.current_painter())
         s.setValue("seed", self.seed.value())
         s.setValue("seed_random", "true" if self.seed_random.isChecked() else "false")
         s.setValue("count", self.count.value())
@@ -2242,6 +2383,8 @@ class MainWindow(QMainWindow):
         s.setValue("auto_unload", "true" if self.auto_unload.isChecked() else "false")
         s.setValue("notify_done", "true" if self.notify_done.isChecked() else "false")
         s.setValue("date_folders", "true" if self.date_folders.isChecked() else "false")
+        s.setValue("up_method", self.up_method.currentData())
+        s.setValue("up_model", self.up_model.edit.text())
         s.setValue("endless", "true" if self.endless.isChecked() else "false")
         s.setValue("vary", "true" if self.vary.isChecked() else "false")
         s.setValue("vary_style", "true" if self.vary_style.isChecked() else "false")
@@ -2260,6 +2403,9 @@ class MainWindow(QMainWindow):
     # ================= 生成 =================
     def start_batch(self):
         if self.proc and self.proc.state() != QProcess.NotRunning:
+            return
+        if self.upscaling():
+            QMessageBox.information(self, "確認", "いま画像を2倍にしています。終わってから生成してください。")
             return
         if not self.prompt.toPlainText().strip():
             QMessageBox.warning(self, "確認", "プロンプトを入力してください（日本語なら「英語に変換」を押してください）。")
@@ -2303,15 +2449,19 @@ class MainWindow(QMainWindow):
 
     def pick_variation(self):
         """おまかせバリエーション：この1枚に足す言葉と画風を決める（やり直しのときは同じものを使う）"""
-        self.slot_words, self.slot_word_labels, self.slot_style = [], [], None
+        self.slot_words, self.slot_word_labels, self.slot_style, self.slot_painter = [], [], None, None
         if not self.vary.isChecked():
             return
         for title, words in random.sample(PROMPT_HELPERS, 2):
             ja, en = random.choice(words)
             self.slot_words.append(en)
             self.slot_word_labels.append(ja)
-        if self.vary_style.isChecked() and self.current_style() < 0:
-            self.slot_style = random.randrange(len(STYLES))
+        if self.vary_style.isChecked() and self.current_style() < 0 and self.current_painter() < 0:
+            # 画風か画家風のどちらかを、おまかせで選ぶ
+            if random.random() < 0.5:
+                self.slot_style = random.randrange(len(STYLES))
+            else:
+                self.slot_painter = random.randrange(len(PAINTERS))
 
     def slot_label(self):
         return f"{self.slot + 1}枚目" if self.is_endless else f"{self.slot + 1}/{self.batch_total}"
@@ -2330,13 +2480,16 @@ class MainWindow(QMainWindow):
         save_dir = self.batch_dir
         os.makedirs(save_dir, exist_ok=True)
         self.current_out = os.path.join(save_dir, f"{stamp}_s{seed}.png")
-        full = self.full_prompt(extra_words=self.slot_words, style_idx=self.slot_style)
+        full = self.full_prompt(extra_words=self.slot_words, style_idx=self.slot_style,
+                                painter_idx=self.slot_painter)
+        pi = self.current_painter() if self.slot_painter is None else self.slot_painter
         neg = self.full_negative()
         st = self.current_style() if self.slot_style is None else self.slot_style
         self.current_meta = {
             "japanese": self.ja.toPlainText().strip(),
             "prompt": self.prompt.toPlainText().strip(),
             "style": STYLES[st][0] if st >= 0 else "",
+            "painter": PAINTERS[pi][0] if pi >= 0 else "",
             "full_prompt": full,
             "negative": self.neg.toPlainText().strip(),
             "full_negative": neg,
@@ -2385,8 +2538,10 @@ class MainWindow(QMainWindow):
         again = "（やり直し）" if self.retry_used else ""
         self.status.setText(f"生成中… {self.slot_label()}{again}（シード {seed}）")
         self.log.appendPlainText(f"\n===== {self.slot_label()}{again}  seed={seed} =====\n{full}")
-        if self.slot_word_labels or self.slot_style is not None:
-            vs = "・".join(self.slot_word_labels + ([STYLES[self.slot_style][0]] if self.slot_style is not None else []))
+        if self.slot_word_labels or self.slot_style is not None or self.slot_painter is not None:
+            vs = "・".join(self.slot_word_labels
+                          + ([STYLES[self.slot_style][0]] if self.slot_style is not None else [])
+                          + ([PAINTERS[self.slot_painter][0] + "風"] if self.slot_painter is not None else []))
             self.log.appendPlainText(f"[おまかせ] {vs}")
         if prepared:
             self.log.appendPlainText(f"[元画像] {init_src}（変化の強さ {self.strength.value():.2f}）")
@@ -2640,6 +2795,8 @@ class MainWindow(QMainWindow):
         self.as_init_btn.setEnabled(True)
         self.del_btn.setEnabled(True)
         self.fav_btn.setEnabled(True)
+        for b in (self.up_btn, self.wall_btn, self.kazari_btn):
+            b.setEnabled(not self.upscaling())
         fav = self.is_fav(path)
         self.fav_btn.setChecked(fav)
         self.fav_btn.setText("★ お気に入り" if fav else "☆ お気に入り")
@@ -2654,6 +2811,10 @@ class MainWindow(QMainWindow):
             parts.append(f"プロンプト: {pr[:120] + '…' if len(pr) > 120 else pr}")
             if m.get("style"):
                 parts.append(f"画風: {m['style']}")
+            if m.get("painter"):
+                parts.append(f"画家風: {m['painter']}")
+            if m.get("upscaled_from"):
+                parts.append(f"2倍にした画像（元: {m['upscaled_from']}、{m.get('upscale_method', '')}）")
             if m.get("model"):
                 parts.append(f"モデル: {os.path.splitext(m['model'])[0]}")
             parts.append(
@@ -2694,6 +2855,7 @@ class MainWindow(QMainWindow):
         for i, (name, _) in enumerate(STYLES):
             if name == m.get("style"):
                 self.style_buttons[i].setChecked(True)
+        self.set_painter_by_name(m.get("painter", ""))
         size = f"{m.get('width')}x{m.get('height')}"
         if self.size.findText(size) < 0:
             self.size.addItem(size)
@@ -2882,7 +3044,8 @@ class MainWindow(QMainWindow):
                 self.preview.setPixmap(QPixmap())
                 self.preview.setText("ここに画像が表示されます")
                 self.info.setText("")
-                for b in (self.reuse_btn, self.as_init_btn, self.fav_btn, self.del_btn):
+                for b in (self.reuse_btn, self.as_init_btn, self.fav_btn, self.del_btn,
+                          self.up_btn, self.wall_btn, self.kazari_btn):
                     b.setEnabled(False)
         self.save_favs()
         self.update_hist_count()
@@ -2935,6 +3098,12 @@ class MainWindow(QMainWindow):
         a_review = menu.addAction("🌅 ここから見返す")
         a_copy = menu.addAction("★の画像をまとめてフォルダにコピー…")
         menu.addSeparator()
+        a_up = menu.addAction("🔍 2倍にする")
+        a_up.setEnabled(not self.upscaling())
+        a_wall = menu.addAction("🖥 壁紙にする")
+        a_kazari = menu.addAction("🎨 かざり窓で背景にする")
+        a_tsumugi = menu.addAction(f"🎞 選んだ{len(sel)}枚をつむぎ窓へ" if len(sel) > 1 else "🎞 ★の画像をつむぎ窓へ")
+        menu.addSeparator()
         a_del = menu.addAction(f"🗑 削除（{len(sel)}枚）" if len(sel) > 1 else "🗑 削除")
         act = menu.exec(self.history.viewport().mapToGlobal(pos))
         if act == a_fav:
@@ -2957,6 +3126,14 @@ class MainWindow(QMainWindow):
             dlg.show()
         elif act == a_copy:
             self.copy_favorites()
+        elif act == a_up:
+            self.upscale_image(path)
+        elif act == a_wall:
+            self.set_wallpaper(path)
+        elif act == a_kazari:
+            self.send_to_kazari(path)
+        elif act == a_tsumugi:
+            self.send_to_tsumugi(sel if len(sel) > 1 else None)
         elif act == a_del:
             self.delete_images(sel or [path])
 
@@ -3006,6 +3183,242 @@ class MainWindow(QMainWindow):
         if skipped:
             msg += f"（同じ名前があった {skipped}枚は飛ばしました）"
         QMessageBox.information(self, "★をコピー", f"{msg}\n{dest}")
+
+    # ---------- 壁紙・ほかの窓へ送る ----------
+    def upscaling(self):
+        return bool(getattr(self, "up_proc", None)) and self.up_proc.state() != QProcess.NotRunning
+
+    # ---------- 2倍にする ----------
+    def upscale_model_path(self):
+        return self.up_model.text() or os.path.join(self.models_dir.text(), UPSCALE_MODEL_REL)
+
+    def show_upscale_caps(self):
+        caps = sd_cli_caps(self.sd_cli.text())
+        model_ok = os.path.isfile(self.upscale_model_path())
+        if not caps["help"]:
+            txt = "sd-cli の説明を読めませんでした（場所を確かめてください）"
+        elif caps["upscale_mode"] and caps["upscale_model"]:
+            txt = "✅ この sd-cli は拡大専用のAIに対応しています。"
+            txt += "　✅ 拡大モデルもあります" if model_ok else "　❌ 拡大モデルがありません（はじめての準備でダウンロードできます）"
+        else:
+            txt = ("❌ この sd-cli は、できあがった画像だけを拡大する機能に対応していないようです。"
+                   "「AIで描き込みながら拡大」を使います（はじめての準備で sd-cli を最新版に作り直すと使えるかもしれません）")
+        if caps["vae_tiling"]:
+            txt += "\n大きな画像は少しずつ処理する設定（--vae-tiling）で作ります"
+        self.up_caps.setText(txt)
+        return caps
+
+    def upscale_image(self, path, force_ai=False):
+        if not path or not os.path.isfile(path) or self.upscaling():
+            return
+        if self.proc and self.proc.state() != QProcess.NotRunning:
+            QMessageBox.information(self, "2倍にする", "いま生成中です。終わってから使ってください。")
+            return
+        cli = self.sd_cli.text()
+        if not os.path.isfile(cli):
+            QMessageBox.warning(self, "2倍にする", "sd-cli が見つかりません。設定タブで指定してください。")
+            return
+        caps = sd_cli_caps(cli)
+        up_model = self.upscale_model_path()
+        esrgan_ok = caps["upscale_mode"] and caps["upscale_model"] and os.path.isfile(up_model)
+        method = self.up_method.currentData()
+        if method == "esrgan" and not esrgan_ok:
+            why = ("拡大モデルがありません。設定タブの「はじめての準備」でダウンロードできます。"
+                   if caps["upscale_mode"] else
+                   "この sd-cli は拡大専用のAIに対応していないようです。")
+            QMessageBox.information(self, "2倍にする", why + "\n設定タブの「2倍にする方法」を「おまかせ」にすると、AI描き込みで2倍にします。")
+            return
+        use_esrgan = esrgan_ok and method != "ai" and not force_ai
+
+        img = QImage(path)
+        if img.isNull():
+            return
+        w0, h0 = img.width(), img.height()
+        tw, th = w0 * 2, h0 * 2
+        base = os.path.splitext(path)[0]
+        out = base + "_x2.png"
+        n = 2
+        while os.path.exists(out):
+            out = f"{base}_x2_{n}.png"
+            n += 1
+        meta = self.read_meta(path) or {}
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        in_dir = os.path.join(self.outdir.text(), ".inputs")
+        os.makedirs(in_dir, exist_ok=True)
+
+        if use_esrgan:
+            tmp = os.path.join(in_dir, f"up_{stamp}_x4.png")
+            args = ["-M", "upscale", "-i", path, "--upscale-model", up_model, "-o", tmp]
+            method_txt = "拡大専用のAI（ESRGAN）"
+        else:
+            tw, th = (tw // 64) * 64 or 64, (th // 64) * 64 or 64
+            if max(tw, th) > 2048 and QMessageBox.question(
+                    self, "2倍にする",
+                    f"{tw}×{th} ととても大きくなります。内蔵GPUだと時間がかかり、"
+                    "途中で止まることもあります。続けますか？") != QMessageBox.Yes:
+                return
+            model = self.model_path()
+            if meta.get("model"):
+                for j in range(self.model_combo.count()):
+                    if os.path.basename(self.model_combo.itemData(j) or "") == meta["model"]:
+                        model = self.model_combo.itemData(j)
+                        break
+            if not os.path.isfile(model):
+                QMessageBox.warning(self, "2倍にする", "モデルが見つかりません。")
+                return
+            src = os.path.join(in_dir, f"up_{stamp}_input.png")
+            img.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation).convertToFormat(
+                QImage.Format_RGB888).save(src, "PNG")
+            # 条件の記録がない画像は、絵の中身を変えないよう当たりさわりのない言葉だけにする
+            prompt = meta.get("full_prompt") or "high quality, detailed, sharp focus"
+            neg = meta.get("full_negative", "")
+            steps = int(meta.get("steps") or self.steps.value())
+            steps = max(steps, math.ceil(4 / UPSCALE_STRENGTH))
+            cfg = float(meta.get("cfg_scale") or self.cfg.value())
+            seed = int(meta.get("seed", random.randint(0, 2_147_483_647)))
+            tmp = out
+            args = ["-m", model, "-p", prompt, "-W", str(tw), "-H", str(th), "--steps", str(steps),
+                    "--cfg-scale", f"{cfg}", "-s", str(seed), "-i", src,
+                    "--strength", f"{UPSCALE_STRENGTH:.2f}", "-o", tmp]
+            if neg:
+                args += ["-n", neg]
+            if "<lora:" in prompt:
+                args += ["--lora-model-dir", self.lora_dir.text()]
+            if caps["vae_tiling"]:
+                args.append("--vae-tiling")
+            method_txt = "AI描き込み"
+
+        self.up_job = {"src": path, "out": out, "tmp": tmp, "w": w0 * 2, "h": h0 * 2,
+                       "meta": meta, "method": method_txt, "started": datetime.now(),
+                       "esrgan": use_esrgan}
+        self.log.appendPlainText(f"\n===== 2倍にする（{method_txt}）: {os.path.basename(path)} =====")
+        self.status.setText(f"2倍にしています（{method_txt}）…")
+        self.gen_btn.setEnabled(False)
+        for b in (self.up_btn,):
+            b.setEnabled(False)
+        self.up_proc = QProcess(self)
+        self.up_proc.setProcessChannelMode(QProcess.MergedChannels)
+        self.up_proc.readyReadStandardOutput.connect(self.on_up_output)
+        self.up_proc.finished.connect(self.on_up_finished)
+        self.up_proc.errorOccurred.connect(
+            lambda e: self.on_up_finished(-1, None) if e == QProcess.FailedToStart else None)
+        self.up_proc.start(cli, args)
+
+    def on_up_output(self):
+        data = bytes(self.up_proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        data = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", data)
+        for line in data.replace("\r", "\n").splitlines():
+            if not line.strip():
+                continue
+            m = STEP_RE.search(line)
+            if m:
+                self.status.setText(f"2倍にしています（{self.up_job['method']}） {m.group(1)}/{m.group(2)}")
+                if int(m.group(1)) < int(m.group(2)):
+                    continue
+            self.log.appendPlainText(line)
+
+    def on_up_finished(self, code, _status=None):
+        job = getattr(self, "up_job", None)
+        self.gen_btn.setEnabled(True)
+        if not job:
+            return
+        self.up_job = None
+        ok = code == 0 and os.path.isfile(job["tmp"])
+        if ok and job["tmp"] != job["out"]:
+            # 拡大専用のAIは4倍で出てくるので、2倍に縮めて仕上げる
+            big = QImage(job["tmp"])
+            ok = not big.isNull() and big.scaled(job["w"], job["h"], Qt.IgnoreAspectRatio,
+                                                 Qt.SmoothTransformation).save(job["out"], "PNG")
+            try:
+                os.remove(job["tmp"])
+            except OSError:
+                pass
+        sec = (datetime.now() - job["started"]).total_seconds()
+        if not ok and job.get("esrgan") and self.up_method.currentData() == "auto":
+            self.log.appendPlainText("[2倍] 拡大専用のAIでうまくいかなかったので、AI描き込みでやり直します")
+            QTimer.singleShot(3000, lambda: self.upscale_image(job["src"], force_ai=True))
+            return
+        if not ok:
+            self.status.setText("2倍にできませんでした。ログを確認してください")
+            self.log.appendPlainText(f"[2倍] 失敗しました（終了コード {code}）")
+            if self.shown:
+                self.up_btn.setEnabled(True)
+            return
+        meta = dict(job["meta"])
+        res = QImage(job["out"])
+        meta.update({"width": res.width(), "height": res.height(),
+                     "upscaled_from": os.path.basename(job["src"]),
+                     "upscale_method": job["method"],
+                     "created": datetime.now().isoformat(timespec="seconds"),
+                     "seconds": round(sec, 1)})
+        try:
+            with open(self.meta_path(job["out"]), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+        self.add_history(job["out"], top=True)
+        self.show_image(job["out"])
+        self.status.setText(f"2倍にしました（{res.width()}×{res.height()}、{fmt_time(sec)}）")
+        self.log.appendPlainText(f"[2倍] できました: {job['out']}")
+
+    def set_wallpaper(self, path):
+        if not path or not os.path.isfile(path):
+            return
+        if not shutil.which("gsettings"):
+            QMessageBox.information(self, "壁紙", "gsettings が見つからないため、壁紙を変えられませんでした。")
+            return
+        # 履歴から消しても壁紙が消えないよう、壁紙用のフォルダにコピーしてから使う
+        bg_dir = os.path.join(HOME, ".local", "share", "backgrounds")
+        os.makedirs(bg_dir, exist_ok=True)
+        dest = os.path.join(bg_dir, "egakimado_" + os.path.basename(path))
+        try:
+            shutil.copy2(path, dest)
+        except OSError as e:
+            QMessageBox.warning(self, "壁紙", f"コピーできませんでした: {e}")
+            return
+        uri = QUrl.fromLocalFile(dest).toString()
+        for key, val in (("picture-uri", uri), ("picture-uri-dark", uri), ("picture-options", "zoom")):
+            QProcess.execute("gsettings", ["set", "org.gnome.desktop.background", key, val])
+        self.status.setText("壁紙にしました")
+        self.log.appendPlainText(f"[壁紙] {dest}")
+
+    def find_mado(self, cmd, name, repo):
+        exe = shutil.which(cmd)
+        if not exe:
+            QMessageBox.information(
+                self, name, f"{name}が見つかりませんでした。\n"
+                f"https://github.com/kenjiiida-commits/{repo} から入れてください。")
+        return exe
+
+    def send_to_kazari(self, path):
+        if not path or not os.path.isfile(path):
+            return
+        exe = self.find_mado("kazari-mado", "かざり窓", "KazariMado")
+        if exe:
+            QProcess.startDetached(exe, ["--background", path])
+            self.status.setText("かざり窓に背景として送りました")
+
+    def send_to_tsumugi(self, paths=None):
+        if paths is None:
+            sel = self.selected_paths()
+            if len(sel) > 1:
+                paths = sel
+            else:
+                paths = [p for p in scan_images(self.outdir.text()) if self.is_fav(p)]
+                if paths and QMessageBox.question(
+                        self, "つむぎ窓へ", f"★を付けた画像 {len(paths)}枚を、つむぎ窓に送りますか？\n"
+                        "（履歴で Ctrl を押しながら選ぶと、選んだ画像だけを送れます）") != QMessageBox.Yes:
+                    return
+        paths = [p for p in paths if os.path.isfile(p)]
+        if not paths:
+            QMessageBox.information(self, "つむぎ窓へ", "送る画像がありません。★を付けるか、履歴で2枚以上選んでください。")
+            return
+        exe = self.find_mado("tsumugi-mado", "つむぎ窓", "TsumugiMado")
+        if not exe:
+            return
+        paths = sorted(paths, key=lambda p: os.path.getmtime(p))  # 作った順に並べる
+        QProcess.startDetached(exe, paths)
+        self.status.setText(f"つむぎ窓に {len(paths)}枚を送りました")
 
     def open_folder(self):
         d = self.outdir.text()
