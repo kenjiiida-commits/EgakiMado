@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "えがき窓"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 HOME = os.path.expanduser("~")
 DEFAULT_SD_CLI = os.path.join(HOME, "stable-diffusion.cpp/build/bin/sd-cli")
 DEFAULT_MODELS_DIR = os.path.join(HOME, "sd-models")
@@ -42,10 +42,53 @@ DEFAULT_LMS_URL = "http://localhost:1234"
 DEFAULT_LORA_DIR = os.path.join(HOME, "sd-models/lora")
 DEFAULT_LMS_CLI = os.path.join(HOME, ".lmstudio/bin/lms")
 
+# サイズの一覧（幅x高さ）。SDXL は 1024×1024 前後の大きさがいちばんきれいに描ける
 SIZES = [
-    "512x512", "512x768", "768x512", "768x768",
-    "1024x1024", "832x1216", "1216x832", "896x1152", "1152x896",
+    # 正方形
+    "512x512", "768x768", "1024x1024",
+    # 横長 16:9（YouTube・動画・サムネ向け）
+    "912x512", "1024x576", "1280x720", "1344x768",
+    # 横長（そのほか）
+    "768x512", "1152x896", "1216x832", "1536x640",
+    # 縦長
+    "512x768", "576x1024", "768x1344", "832x1216", "896x1152",
 ]
+
+
+def size_label(w, h):
+    """サイズの横に出す説明（向き・比率・大きさ）"""
+    common = [((16, 9), "16:9"), ((9, 16), "9:16"), ((4, 3), "4:3"), ((3, 4), "3:4"),
+              ((3, 2), "3:2"), ((2, 3), "2:3"), ((1, 1), "1:1"), ((21, 9), "21:9"), ((9, 21), "9:21")]
+    r = w / h
+    ratio = None
+    for (a, b), name in common:
+        t = a / b
+        if abs(r - t) < 0.002:
+            ratio = name
+            break
+        if abs(r - t) / t < 0.035:
+            ratio = f"ほぼ{name}"
+            break
+    if ratio is None:
+        ratio = f"{r:.2f}:1"
+    kind = "正方形" if w == h else ("横長" if w > h else "縦長")
+    mp = w * h / 1_000_000
+    tip = ""
+    if mp > 1.3:
+        tip = "　大きめ：時間がかかります"
+    elif mp < 0.5:
+        tip = "　小さめ：SDXL-Turbo 向き"
+    return f"{kind} {ratio}・約{mp:.1f}メガピクセル{tip}"
+
+
+def normalize_size(text):
+    """「1280×720」「1280 x 720」などを「1280x720」にし、8の倍数・256〜2048 にそろえる"""
+    m = re.match(r"\s*(\d{2,5})\s*[x×X＊*]\s*(\d{2,5})\s*$", text or "")
+    if not m:
+        return None
+    w, h = (min(max(int(v), 256), 2048) for v in m.groups())
+    w, h = (w + 4) // 8 * 8, (h + 4) // 8 * 8
+    return f"{w}x{h}"
 
 ANIME_QUALITY = "masterpiece, high score, great score, absurdres"
 ANIME_NEGATIVE = (
@@ -1246,6 +1289,14 @@ class MainWindow(QMainWindow):
 
         self.size = QComboBox()
         self.size.addItems(SIZES)
+        self.size.setEditable(True)
+        self.size.setInsertPolicy(QComboBox.NoInsert)
+        self.size.setToolTip("一覧から選ぶか、「1600x896」のように幅x高さを入力して Enter を押してください。\n"
+                             "8の倍数にそろえます。16:9 の横長なら 1344x768 か 1024x576 がおすすめです")
+        self.size.lineEdit().editingFinished.connect(self.on_size_typed)
+        self.size.currentTextChanged.connect(self.update_size_label)
+        self.size_info = QLabel("")
+        self.size_info.setStyleSheet("color:#888;")
         self.steps = QSpinBox()
         self.steps.setRange(1, 100)
         self.cfg = QDoubleSpinBox()
@@ -1388,7 +1439,13 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.lora_weight, 0, 2)
         ll.addWidget(self.lora_trigger, 1, 0, 1, 3)
         form.addRow("LoRA", lora_box)
-        form.addRow("サイズ", self.size)
+        size_box = QWidget()
+        szl = QVBoxLayout(size_box)
+        szl.setContentsMargins(0, 0, 0, 0)
+        szl.setSpacing(2)
+        szl.addWidget(self.size)
+        szl.addWidget(self.size_info)
+        form.addRow("サイズ", size_box)
         form.addRow("ステップ数", self.steps)
         form.addRow("CFGスケール", self.cfg)
         form.addRow("シード", seed_box)
@@ -1519,7 +1576,7 @@ class MainWindow(QMainWindow):
             "lora": self.lora.currentData() or "",
             "lora_weight": round(self.lora_weight.value(), 2),
             "lora_trigger": self.lora_trigger.text().strip(),
-            "size": self.size.currentText(),
+            "size": self.size_text(),
             "steps": self.steps.value(),
             "cfg": round(self.cfg.value(), 2),
             "seed_random": self.seed_random.isChecked(),
@@ -1864,6 +1921,26 @@ class MainWindow(QMainWindow):
                 return i
         return -1
 
+    def size_text(self):
+        """今のサイズを「幅x高さ」で返す（手で入力されたものもそろえる）"""
+        return normalize_size(self.size.currentText()) or "1024x1024"
+
+    def on_size_typed(self):
+        norm = normalize_size(self.size.currentText())
+        if not norm:
+            self.status.setText("サイズは「1344x768」のように、幅x高さで入力してください")
+            norm = "1024x1024"
+        if self.size.findText(norm) < 0:
+            self.size.addItem(norm)
+        self.size.setCurrentText(norm)
+        self.remember_model_settings()
+
+    def update_size_label(self, *_):
+        norm = normalize_size(self.size.currentText())
+        if norm and hasattr(self, "size_info"):
+            w, h = map(int, norm.split("x"))
+            self.size_info.setText(size_label(w, h))
+
     def on_painter(self, idx, checked):
         for i, b in enumerate(self.painter_buttons):
             if i != idx:
@@ -1977,7 +2054,7 @@ class MainWindow(QMainWindow):
         allm[os.path.basename(path)] = {
             "steps": self.steps.value(),
             "cfg": round(self.cfg.value(), 2),
-            "size": self.size.currentText(),
+            "size": self.size_text(),
             "kind": self.kind,
         }
         self.settings.setValue("model_settings", json.dumps(allm, ensure_ascii=False))
@@ -2022,7 +2099,7 @@ class MainWindow(QMainWindow):
         if img.isNull():
             return
         ratio = img.width() / img.height()
-        cw, ch = map(int, self.size.currentText().split("x"))
+        cw, ch = map(int, self.size_text().split("x"))
         area = cw * ch
         candidates = []
         for t in SIZES:
@@ -2475,7 +2552,7 @@ class MainWindow(QMainWindow):
             self.finish_batch(f"保存先の空きが少なくなったので止めました（残り {free_gb:.1f}GB）")
             return
         seed = (self.base_seed + self.slot) % 2_147_483_647
-        w, h = self.size.currentText().split("x")
+        w, h = self.size_text().split("x")
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         save_dir = self.batch_dir
         os.makedirs(save_dir, exist_ok=True)
