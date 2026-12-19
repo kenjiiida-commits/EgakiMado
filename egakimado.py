@@ -20,19 +20,19 @@ import sys
 from datetime import timedelta
 from datetime import datetime
 
-from PySide6.QtCore import QByteArray, QFile, QProcess, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QFile, QPoint, QProcess, QRect, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
-    QFileDialog, QFormLayout, QGroupBox, QInputDialog, QMenu, QScrollArea, QToolButton,
+    QFileDialog, QFormLayout, QFrame, QGroupBox, QInputDialog, QLayout, QMenu, QScrollArea, QToolButton,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
 APP_NAME = "えがき窓"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 HOME = os.path.expanduser("~")
 DEFAULT_SD_CLI = os.path.join(HOME, "stable-diffusion.cpp/build/bin/sd-cli")
 DEFAULT_MODELS_DIR = os.path.join(HOME, "sd-models")
@@ -275,7 +275,31 @@ TAG_SYSTEM = (
     "Example output: 1girl, solo, silver hair, long hair, blue eyes, school uniform, "
     "smile, looking at viewer, cherry blossoms, outdoors, upper body"
 )
-LIMITS = {False: (14, 50), True: (22, 60)}  # (最大フレーズ数, 最大単語数)
+LIMITS = {False: (14, 50), True: (22, 60)}
+
+EDIT_SYSTEM = (
+    "You edit an existing Stable Diffusion prompt (English, comma-separated phrases).\n"
+    "The user gives the current prompt and a requested change written in Japanese.\n"
+    "Rules:\n"
+    "- Apply ONLY the requested change. Keep every other phrase exactly as it is, in the same order.\n"
+    "- To replace something, change only the phrases about it. To remove something, delete those phrases.\n"
+    "- To add something, add short English phrases near related phrases.\n"
+    "- Keep weights like (word:1.3) and artist names unchanged unless asked.\n"
+    "- Output ONLY the full edited prompt on one line. No explanations, no quotes, no Japanese."
+)
+PHRASE_SYSTEM = (
+    "Translate the Japanese text into one short English phrase for a Stable Diffusion prompt "
+    "(2 to 8 words). Output ONLY the phrase. No quotes, no explanations."
+)
+PHRASE_TAG_SYSTEM = (
+    "Translate the Japanese text into one or two Danbooru-style tags in lowercase for an anime "
+    "image model. Output ONLY the tags, separated by commas. No explanations."
+)
+TO_JA_SYSTEM = (
+    "Translate each English line into short, natural Japanese (a few words). "
+    "Output exactly one line per input line, in the same order. "
+    "No numbering, no English, no extra text."
+)  # (最大フレーズ数, 最大単語数)
 
 
 def tidy_prompt(text, tags=False):
@@ -1078,6 +1102,93 @@ class ReviewDialog(QDialog):
         super().closeEvent(e)
 
 
+class FlowLayout(QLayout):
+    """部品（札）を、横に並べて端で折り返すレイアウト"""
+
+    def __init__(self, parent=None, spacing=4):
+        super().__init__(parent)
+        self.items = []
+        self.setSpacing(spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self.items.append(item)
+
+    def count(self):
+        return len(self.items)
+
+    def itemAt(self, i):
+        return self.items[i] if 0 <= i < len(self.items) else None
+
+    def takeAt(self, i):
+        return self.items.pop(i) if 0 <= i < len(self.items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientations(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._do(QRect(0, 0, w, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        sz = QSize()
+        for it in self.items:
+            sz = sz.expandedTo(it.minimumSize())
+        return sz
+
+    def _do(self, rect, test):
+        x, y, line_h = rect.x(), rect.y(), 0
+        sp = self.spacing()
+        for it in self.items:
+            hint = it.sizeHint()
+            if x + hint.width() > rect.right() and line_h > 0:
+                x = rect.x()
+                y += line_h + sp
+                line_h = 0
+            if not test:
+                it.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + sp
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y()
+
+
+WEIGHT_RE = re.compile(r"^\((.+):([\d.]+)\)$")
+
+
+def split_phrases(text):
+    """プロンプトをカンマで部品に分ける（( ) の中のカンマでは分けない）"""
+    out, cur, depth = [], "", 0
+    for ch in text.replace("\n", " "):
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>":
+            depth = max(depth - 1, 0)
+        if ch == "," and depth == 0:
+            if cur.strip():
+                out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def phrase_core(ph):
+    """「(sunset:1.3)」→（"sunset", 1.3）"""
+    m = WEIGHT_RE.match(ph)
+    return (m.group(1).strip(), float(m.group(2))) if m else (ph, 1.0)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1378,6 +1489,61 @@ class MainWindow(QMainWindow):
         form.addRow("日本語で指示", self.ja)
         form.addRow("", self._wrap(jrow))
         form.addRow("プロンプト", self.prompt)
+
+        # 部品（札）：プロンプトを日本語の札にして並べる
+        self.chip_area = QWidget()
+        self.chip_flow = FlowLayout(self.chip_area)
+        chip_scroll = QScrollArea()
+        chip_scroll.setWidgetResizable(True)
+        chip_scroll.setWidget(self.chip_area)
+        chip_scroll.setMaximumHeight(118)
+        chip_scroll.setMinimumHeight(40)
+        chip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        chip_scroll.setFrameShape(QScrollArea.StyledPanel)
+        chip_tools = QHBoxLayout()
+        add_chip = QPushButton("＋ 部品を足す")
+        add_chip.setToolTip("日本語で書いた言葉を英語にして、プロンプトの最後に足します")
+        add_chip.clicked.connect(self.chip_add)
+        self.chip_ja_btn = QPushButton("🔤 日本語にする")
+        self.chip_ja_btn.setToolTip("部品の英語を、ローカルAIで日本語に訳して表示します")
+        self.chip_ja_btn.clicked.connect(lambda: self.chips_translate(force=True))
+        chip_hint = QLabel("札をクリックすると、書き直す・消す・強める・並べ替えができます")
+        chip_hint.setStyleSheet("color:#888; font-size:11px;")
+        chip_hint.setWordWrap(True)
+        chip_tools.addWidget(add_chip)
+        chip_tools.addWidget(self.chip_ja_btn)
+        chip_tools.addWidget(chip_hint, 1)
+        chip_box = QWidget()
+        cbx = QVBoxLayout(chip_box)
+        cbx.setContentsMargins(0, 0, 0, 0)
+        cbx.setSpacing(3)
+        cbx.addWidget(chip_scroll)
+        cbx.addLayout(chip_tools)
+        form.addRow("部品", chip_box)
+
+        # 直したいこと：日本語で書くと、その部分だけ英語を書き換える
+        fix_row = QHBoxLayout()
+        self.fix_req = QLineEdit()
+        self.fix_req.setPlaceholderText("直したいこと（例：空を夕焼けに／犬を猫に／人を消す／もっと明るく）")
+        self.fix_req.returnPressed.connect(self.fix_prompt)
+        self.fix_btn = QPushButton("✏ 英語を直す")
+        self.fix_btn.clicked.connect(self.fix_prompt)
+        self.undo_btn = QPushButton("↶ 戻す")
+        self.undo_btn.setToolTip("プロンプトを、直す前に戻します")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.prompt_undo)
+        fix_row.addWidget(self.fix_req, 1)
+        fix_row.addWidget(self.fix_btn)
+        fix_row.addWidget(self.undo_btn)
+        form.addRow("直したいこと", self._wrap(fix_row))
+
+        self.prompt_history = []
+        self.ja_cache = {}
+        self.chip_timer = QTimer(self)
+        self.chip_timer.setSingleShot(True)
+        self.chip_timer.setInterval(500)
+        self.chip_timer.timeout.connect(self.rebuild_chips)
+        self.prompt.textChanged.connect(self.chip_timer.start)
         helper_box = QWidget()
         hb = QHBoxLayout(helper_box)
         hb.setContentsMargins(0, 0, 0, 0)
@@ -2292,6 +2458,274 @@ class MainWindow(QMainWindow):
         self.status.setText(f"LLMモデルを{len(ids)}個見つけました")
         reply.deleteLater()
 
+    # ================= ローカルAIに頼む（共通） =================
+    def lms_chat(self, system, user, done, max_tokens=1024):
+        """LM Studio に1回たずねて、答え（文字）を done(text, error) に渡す"""
+        body = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": 0.2, "max_tokens": max_tokens, "stream": False}
+        model = self.lms_model.currentText().strip()
+        if model:
+            body["model"] = model
+        req = QNetworkRequest(QUrl(self.lms_base() + "/v1/chat/completions"))
+        req.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+        req.setTransferTimeout(180000)
+        reply = self.net.post(req, QByteArray(json.dumps(body).encode("utf-8")))
+
+        def finished():
+            raw = bytes(reply.readAll()).decode("utf-8", errors="replace")
+            err = reply.errorString() if reply.error() != QNetworkReply.NoError else ""
+            reply.deleteLater()
+            text = ""
+            if not err:
+                try:
+                    text = json.loads(raw)["choices"][0]["message"].get("content") or ""
+                except (ValueError, KeyError, IndexError):
+                    err = "答えを読み取れませんでした"
+            text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+            text = re.sub(r"<think>.*", "", text, flags=re.S).strip()
+            if not err and not text:
+                err = "答えが空でした（考えるタイプのモデルだと起きることがあります）"
+            done(text, err)
+        reply.finished.connect(finished)
+
+    # ================= 直したいこと =================
+    def push_prompt_history(self):
+        cur = self.prompt.toPlainText()
+        if not self.prompt_history or self.prompt_history[-1] != cur:
+            self.prompt_history.append(cur)
+            self.prompt_history = self.prompt_history[-30:]
+        self.undo_btn.setEnabled(True)
+
+    def prompt_undo(self):
+        if not self.prompt_history:
+            return
+        self.prompt.setPlainText(self.prompt_history.pop())
+        self.undo_btn.setEnabled(bool(self.prompt_history))
+        self.status.setText("プロンプトを1つ前に戻しました")
+
+    def set_prompt_with_undo(self, text):
+        self.push_prompt_history()
+        self.prompt.setPlainText(text)
+
+    def fix_prompt(self):
+        req = self.fix_req.text().strip()
+        cur = self.prompt.toPlainText().strip()
+        if not req:
+            QMessageBox.information(self, "直したいこと", "「空を夕焼けに」のように、直したいことを日本語で書いてください。")
+            return
+        if not cur:
+            QMessageBox.information(self, "直したいこと", "先にプロンプトを作ってください（「英語に変換」など）。")
+            return
+        self.fix_btn.setEnabled(False)
+        self.status.setText(f"「{req}」に合わせて英語を直しています…")
+        user = f"Current prompt:\n{cur}\n\nRequested change (Japanese):\n{req}"
+        self.lms_chat(EDIT_SYSTEM, user, lambda text, err: self.on_fixed(req, cur, text, err), max_tokens=1500)
+
+    def on_fixed(self, req, before, text, err):
+        self.fix_btn.setEnabled(True)
+        if err:
+            self.status.setText("直せませんでした")
+            QMessageBox.warning(self, "直したいこと", f"ローカルAIで直せませんでした：{err}\n\n"
+                                "LM Studio のサーバーが起動しているか確かめてください。")
+            return
+        text = " ".join(text.strip().strip('"').strip("「」").split())
+        text = re.sub(r"^(prompt|Prompt|Edited prompt)\s*:\s*", "", text)
+        new = ", ".join(dict.fromkeys(split_phrases(text)))  # 同じ部品の重なりだけ取る
+        if not new:
+            self.status.setText("直せませんでした（答えが空でした）")
+            return
+        old_set = {p.lower() for p in split_phrases(before)}
+        new_set = {p.lower() for p in split_phrases(new)}
+        added = [p for p in split_phrases(new) if p.lower() not in old_set]
+        removed = [p for p in split_phrases(before) if p.lower() not in new_set]
+        if not added and not removed:
+            self.status.setText("変わったところがありませんでした。言い方を変えてみてください")
+            return
+        self.set_prompt_with_undo(new)
+        self.fix_req.clear()
+        self.log.appendPlainText(f"[直す] {req}")
+        if added:
+            self.log.appendPlainText("  足した: " + ", ".join(added))
+        if removed:
+            self.log.appendPlainText("  消した: " + ", ".join(removed))
+        self.status.setText(f"「{req}」に直しました（足した {len(added)}・消した {len(removed)}）。気に入らなければ「↶ 戻す」")
+        self.chips_translate()
+
+    # ================= 部品（札） =================
+    def load_ja_cache(self):
+        try:
+            self.ja_cache = json.loads(self.settings.value("ja_cache", "{}"))
+        except ValueError:
+            self.ja_cache = {}
+        for _t, words in PROMPT_HELPERS:          # 「言葉を足す」の言葉は最初から日本語がわかる
+            for ja, en in words:
+                for part in en.split(","):
+                    self.ja_cache.setdefault(part.strip().lower(), ja)
+        for name, en in STYLES:
+            self.ja_cache.setdefault(en.lower(), f"{name}（画風）")
+
+    def save_ja_cache(self):
+        if len(self.ja_cache) > 3000:   # 大きくなりすぎたら古いものから捨てる
+            self.ja_cache = dict(list(self.ja_cache.items())[-2000:])
+        self.settings.setValue("ja_cache", json.dumps(self.ja_cache, ensure_ascii=False))
+
+    def chip_label(self, ph):
+        core, w = phrase_core(ph)
+        ja = self.ja_cache.get(core.lower())
+        label = ja or core
+        if w > 1.0:
+            label = "⬆ " + label
+        elif w < 1.0:
+            label = "⬇ " + label
+        return label, bool(ja)
+
+    def rebuild_chips(self):
+        while self.chip_flow.count():
+            it = self.chip_flow.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        phrases = split_phrases(self.prompt.toPlainText())
+        for i, ph in enumerate(phrases):
+            label, has_ja = self.chip_label(ph)
+            b = QToolButton()
+            b.setText(label)
+            b.setToolTip(ph)
+            b.setStyleSheet(
+                "QToolButton{border:1px solid #9ab; border-radius:10px; padding:2px 8px;"
+                f"background:{'#eef6ff' if has_ja else '#f4f4f4'};}}"
+                "QToolButton:hover{background:#dbeaff;}")
+            b.clicked.connect(lambda _c=False, idx=i, btn=b: self.chip_menu(idx, btn))
+            self.chip_flow.addWidget(b)
+        self.chip_area.updateGeometry()
+        missing = [ph for ph in phrases if not self.ja_cache.get(phrase_core(ph)[0].lower())]
+        self.chip_ja_btn.setText(f"🔤 日本語にする（{len(missing)}）" if missing else "🔤 日本語にする")
+
+    def chip_set(self, phrases):
+        self.set_prompt_with_undo(", ".join(phrases))
+
+    def chip_menu(self, idx, btn):
+        phrases = split_phrases(self.prompt.toPlainText())
+        if not 0 <= idx < len(phrases):
+            return
+        ph = phrases[idx]
+        core, w = phrase_core(ph)
+        menu = QMenu(self)
+        title = menu.addAction(f"「{core}」")
+        title.setEnabled(False)
+        a_edit = menu.addAction("✏ 日本語で書き直す…")
+        menu.addSeparator()
+        a_up = menu.addAction("⬆ 強める")
+        a_norm = menu.addAction("＝ ふつうに戻す")
+        a_norm.setEnabled(w != 1.0)
+        a_down = menu.addAction("⬇ 弱める")
+        menu.addSeparator()
+        a_front = menu.addAction("⏮ いちばん前へ（よく効くように）")
+        a_prev = menu.addAction("◀ 1つ前へ")
+        a_next = menu.addAction("▶ 1つ後ろへ")
+        a_prev.setEnabled(idx > 0)
+        a_front.setEnabled(idx > 0)
+        a_next.setEnabled(idx < len(phrases) - 1)
+        menu.addSeparator()
+        a_del = menu.addAction("✕ 消す")
+        act = menu.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
+        if act is None:
+            return
+        if act == a_del:
+            phrases.pop(idx)
+        elif act in (a_up, a_down, a_norm):
+            nw = 1.0 if act == a_norm else round(w + (0.2 if act == a_up else -0.2), 1)
+            nw = min(max(nw, 0.4), 1.8)
+            phrases[idx] = core if abs(nw - 1.0) < 0.01 else f"({core}:{nw})"
+        elif act == a_front:
+            phrases.insert(0, phrases.pop(idx))
+        elif act == a_prev:
+            phrases[idx - 1], phrases[idx] = phrases[idx], phrases[idx - 1]
+        elif act == a_next:
+            phrases[idx + 1], phrases[idx] = phrases[idx], phrases[idx + 1]
+        elif act == a_edit:
+            cur_ja = self.ja_cache.get(core.lower(), "")
+            ja, ok = QInputDialog.getText(self, "部品を書き直す",
+                                          f"「{cur_ja or core}」を、どう書き直しますか？（日本語でOK）", text=cur_ja)
+            if ok and ja.strip():
+                self.chip_translate_one(ja.strip(), lambda en: self.chip_replace(idx, en, w, ja.strip()))
+            return
+        self.chip_set(phrases)
+
+    def chip_replace(self, idx, en, weight, ja):
+        phrases = split_phrases(self.prompt.toPlainText())
+        if not 0 <= idx < len(phrases):
+            return
+        news = split_phrases(en)
+        if abs(weight - 1.0) > 0.01 and len(news) == 1:
+            news = [f"({news[0]}:{weight})"]
+        if len(news) == 1:
+            self.ja_cache[phrase_core(news[0])[0].lower()] = ja
+            self.save_ja_cache()
+        phrases[idx:idx + 1] = news
+        self.chip_set(phrases)
+        self.status.setText(f"「{ja}」に書き直しました")
+        self.chips_translate()
+
+    def chip_add(self):
+        ja, ok = QInputDialog.getText(self, "部品を足す", "足したい言葉を日本語で書いてください（例：赤い傘、雪が降っている）")
+        if ok and ja.strip():
+            def done(en):
+                phrases = split_phrases(self.prompt.toPlainText())
+                news = [p for p in split_phrases(en) if p.lower() not in {x.lower() for x in phrases}]
+                if len(news) == 1:
+                    self.ja_cache[news[0].lower()] = ja.strip()
+                    self.save_ja_cache()
+                self.chip_set(phrases + news)
+                self.status.setText(f"「{ja.strip()}」を足しました")
+                self.chips_translate()
+            self.chip_translate_one(ja.strip(), done)
+
+    def chip_translate_one(self, ja, then):
+        system = PHRASE_TAG_SYSTEM if KINDS[self.kind]["tags"] else PHRASE_SYSTEM
+        self.status.setText(f"「{ja}」を英語にしています…")
+
+        def done(text, err):
+            if err:
+                QMessageBox.warning(self, "部品", f"英語にできませんでした：{err}")
+                self.status.setText("英語にできませんでした")
+                return
+            en = " ".join(text.strip().strip('"').strip("「」").split())
+            en = re.sub(r"^(phrase|Phrase|tags|Tags)\s*:\s*", "", en).rstrip(".")
+            if en:
+                then(en)
+        self.lms_chat(system, ja, done, max_tokens=300)
+
+    def chips_translate(self, force=False):
+        """札の英語を日本語に訳す（訳したものは覚えておき、次からは聞かない）"""
+        phrases = split_phrases(self.prompt.toPlainText())
+        cores = list(dict.fromkeys(phrase_core(p)[0] for p in phrases))
+        missing = [c for c in cores if not self.ja_cache.get(c.lower())]
+        if not missing:
+            if force:
+                self.status.setText("部品はもう全部日本語になっています")
+            return
+        if getattr(self, "_ja_busy", False):
+            return
+        self._ja_busy = True
+        self.chip_ja_btn.setEnabled(False)
+
+        def done(text, err):
+            self._ja_busy = False
+            self.chip_ja_btn.setEnabled(True)
+            if err:
+                if force:
+                    QMessageBox.warning(self, "部品", f"日本語にできませんでした：{err}\n"
+                                        "LM Studio のサーバーが起動しているか確かめてください。")
+                return
+            lines = [re.sub(r"^\s*(\d+[.)、:]|[-・*])\s*", "", ln).strip() for ln in text.splitlines()]
+            lines = [ln for ln in lines if ln]
+            for en, ja in zip(missing, lines):
+                if ja and not re.search(r"[A-Za-z]{4,}", ja):
+                    self.ja_cache[en.lower()] = ja[:30]
+            self.save_ja_cache()
+            self.rebuild_chips()
+        self.lms_chat(TO_JA_SYSTEM, "\n".join(missing), done, max_tokens=800)
+
     def translate(self, then_generate):
         ja = self.ja.toPlainText().strip()
         if not ja:
@@ -2363,8 +2797,9 @@ class MainWindow(QMainWindow):
         text = tidy_prompt(text, tags=KINDS[self.kind]["tags"])
         if before > len(text.split(",")):
             self.log.appendPlainText(f"[整理] {before}個のフレーズを{len(text.split(','))}個に短くしました")
-        self.prompt.setPlainText(text)
+        self.set_prompt_with_undo(text)
         self.status.setText("英語に変換しました")
+        QTimer.singleShot(0, self.chips_translate)
         self.log.appendPlainText(f"[変換] {text}")
         if self.auto_unload.isChecked():
             self.unload_llm(then_generate=self.generate_after_translate)
@@ -2435,6 +2870,8 @@ class MainWindow(QMainWindow):
         self.lora_weight.setValue(float(s.value("lora_weight", 0.8)))
         self.refresh_loras(keep=s.value("lora", ""))
         self.refresh_templates()
+        self.load_ja_cache()
+        self.rebuild_chips()
         self.migrate_old_presets()
         QTimer.singleShot(0, self.queue_load_saved)
         QTimer.singleShot(400, self.maybe_open_setup)
